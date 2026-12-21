@@ -16,9 +16,12 @@ from handlers._shared import (
     _extract_markdown_section,
     _find_album_or_error,
     _find_track_or_error,
+    _lyrics_placeholder_in,
     _parse_pronunciation_table,
     _safe_json,
+    _template_style_tokens_in,
 )
+from tools.state.parsers import sources_verified_cleared
 
 logger = logging.getLogger(__name__)
 
@@ -62,12 +65,12 @@ def _resolve_explicit_decision(file_text: str | None) -> tuple[bool, bool]:
 
 # Catalog model names accepted by the Generation Settings gate
 # (reference/suno/models.md). "Custom: <name>" is accepted by prefix.
-_KNOWN_MODELS = frozenset({"v6", "v6-wild", "v6-mini"})
+_KNOWN_MODELS = frozenset({"v6.1", "v6.1-wild", "v6", "v6-wild", "v6-mini"})
 _DURATION_RE = re.compile(r"(\d{1,2}):(\d{2})")
 
 
 def _is_known_model(value: str) -> bool:
-    """True for a v6-family catalog name or a non-empty ``Custom: <name>``."""
+    """True for a catalog model name or a non-empty ``Custom: <name>``."""
     v = value.strip().lower()
     if v in _KNOWN_MODELS:
         return True
@@ -102,11 +105,25 @@ def _check_pre_gen_gates_for_track(
     warning_count = 0
     is_instrumental = bool(file_text and re.search(r"(?mi)^instrumental:\s*true\b", file_text))
 
-    # Gate 1: Sources Verified
-    sources = t_data.get("sources_verified", "N/A")
-    if sources.lower() == "pending":
+    # Frontmatter and the Track Details row disagree on Instrumental: which gates
+    # apply is unknown, so block and run every gate (#679 item 11; the
+    # pre-generation-check skill's "Instrumental field mismatch").
+    if file_text:
+        # lazy: handlers.generation imports handlers.gates
+        from handlers.generation import _instrumental_state
+
+        _, mismatch = _instrumental_state(file_text)
+        if mismatch:
+            is_instrumental = False
+            gates.append({"gate": "Instrumental Flags Agree", "status": "FAIL",
+                          "severity": "BLOCKING", "detail": mismatch["detail"]})
+            blocking += 1
+
+    # Gate 1: Sources Verified — only Verified (any date) or N/A pass (#679 item 1)
+    sources = str(t_data.get("sources_verified") or "N/A")
+    if not sources_verified_cleared(sources):
         gates.append({"gate": "Sources Verified", "status": "FAIL", "severity": "BLOCKING",
-                      "detail": "Sources not yet verified by human"})
+                      "detail": f"Sources not yet verified by a human (Sources Verified: {sources})"})
         blocking += 1
     else:
         gates.append({"gate": "Sources Verified", "status": "PASS",
@@ -126,6 +143,10 @@ def _check_pre_gen_gates_for_track(
     elif re.search(r'\[TODO\]|\[PLACEHOLDER\]', lyrics_content, re.IGNORECASE):
         gates.append({"gate": "Lyrics Reviewed", "status": "FAIL", "severity": "BLOCKING",
                       "detail": "Lyrics contain [TODO] or [PLACEHOLDER] markers"})
+        blocking += 1
+    elif placeholder := _lyrics_placeholder_in(lyrics_content):
+        gates.append({"gate": "Lyrics Reviewed", "status": "FAIL", "severity": "BLOCKING",
+                      "detail": f"Lyrics Box still holds a placeholder ({placeholder})"})
         blocking += 1
     else:
         gates.append({"gate": "Lyrics Reviewed", "status": "PASS",
@@ -178,9 +199,15 @@ def _check_pre_gen_gates_for_track(
         if style_section:
             style_content = _extract_code_block(style_section)
 
+    leftover_style = _template_style_tokens_in(style_content) if style_content else []
     if not style_content or not style_content.strip():
         gates.append({"gate": "Style Prompt Complete", "status": "FAIL", "severity": "BLOCKING",
                       "detail": "Style Box is empty"})
+        blocking += 1
+    elif leftover_style:
+        gates.append({"gate": "Style Prompt Complete", "status": "FAIL", "severity": "BLOCKING",
+                      "detail": "Style Box still holds the template placeholder: "
+                                + ", ".join(leftover_style)})
         blocking += 1
     else:
         gates.append({"gate": "Style Prompt Complete", "status": "PASS",
@@ -230,8 +257,8 @@ def _check_pre_gen_gates_for_track(
         max_mode_val = (_extract_table_value(settings_section, "Max Mode") or "").strip()
         problems: list[str] = []
         if not _is_known_model(model_val):
-            problems.append(f"Model '{model_val or '—'}' not recognized — use v6, v6-wild, "
-                            "v6-mini or Custom: <name>")
+            problems.append(f"Model '{model_val or '—'}' not recognized — use v6.1, "
+                            "v6.1-wild, v6, v6-wild, v6-mini or Custom: <name>")
         if not _is_variety_off(variety_val):
             problems.append(f"Variety is '{variety_val or '—'}' — Suno rewrites the Style Box "
                             "at any setting above Off; set Off to use it verbatim")
@@ -254,9 +281,7 @@ def _check_pre_gen_gates_for_track(
         found_artists = []
         for entry in blocklist:
             name = entry["name"]
-            assert _text_analysis._artist_blocklist_patterns is not None
-            pattern = _text_analysis._artist_blocklist_patterns.get(name)
-            if pattern and pattern.search(style_content):
+            if _text_analysis._artist_pattern(name).search(style_content):
                 found_artists.append(name)
 
         if found_artists:
@@ -344,11 +369,13 @@ async def run_pre_generation_gates(
     """Run the pre-generation validation gates (8 blocking + 3 advisory) on a track or album.
 
     Gates:
-        1. Sources Verified — sources_verified is not "Pending"
-        2. Lyrics Reviewed — Lyrics Box populated, no [TODO]/[PLACEHOLDER]
+        1. Sources Verified — sources_verified is Verified (any date) or N/A
+        2. Lyrics Reviewed — Lyrics Box populated, no [TODO]/[PLACEHOLDER], and
+           no "[Lyrics here...]" or "[Lyrics to be written]" placeholder lines
         3. Pronunciation Resolved — All Pronunciation Notes entries applied
         4. Explicit Flag Set — Explicit field is "Yes" or "No"
-        5. Style Prompt Complete — Non-empty Style Box with content
+        5. Style Prompt Complete — Non-empty Style Box that is not the
+           template's bracketed placeholder
         6. Artist Names Cleared — No real artist names in Style Box
         7. Homograph Check — No unresolved homographs in lyrics
         8. Lyric Length — Lyrics under 800-word Suno limit
@@ -450,6 +477,21 @@ async def run_pre_generation_gates(
 _END_PUNCT_RE = re.compile(r'[.,:;!?]$')
 
 
+def _starts_lowercase(line: str) -> bool:
+    """True when the first letter or digit of *line* is a lowercase letter.
+
+    "Capitalized" is about the first letter, not the first character. Leading
+    punctuation is skipped, so a backing vocal in parentheses, quoted speech
+    and an elision ("'Cause") are judged on the letter that follows. A line
+    that opens with a digit, or is written in a script with no upper case, has
+    nothing to capitalize and is never flagged.
+    """
+    for ch in line:
+        if ch.isalnum():
+            return ch.islower()
+    return False
+
+
 async def check_streaming_lyrics(album_slug: str, track_slug: str = "") -> str:
     """Check streaming lyrics readiness for an album's tracks.
 
@@ -459,7 +501,9 @@ async def check_streaming_lyrics(album_slug: str, track_slug: str = "") -> str:
         2. Not Empty — Code block has content beyond whitespace
         3. Not Placeholder — Content doesn't match template placeholder
         4. No Section Tags — No [Verse], [Chorus] etc. lines
-        5. Lines Capitalized — Non-blank lines start uppercase
+        5. Lines Capitalized — The first letter of each line is not lowercase
+           (leading punctuation such as "(" or a quotation mark is skipped;
+           a line that opens with a digit is fine)
         6. No End Punctuation — Lines don't end with .,:;!? (ellipsis allowed)
         7. Word Count — >= 20 words; if Suno Lyrics exist, >= 80% of Suno count
 
@@ -575,7 +619,7 @@ async def check_streaming_lyrics(album_slug: str, track_slug: str = "") -> str:
 
             # Check 5: Lines Capitalized
             uncapped = [(ln, line.strip()) for ln, line in non_blank_lines
-                        if line.strip() and not line.strip()[0].isupper()
+                        if _starts_lowercase(line)
                         and not _SECTION_TAG_RE.match(line.strip())]
             if uncapped:
                 examples = ", ".join(

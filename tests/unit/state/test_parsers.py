@@ -107,6 +107,60 @@ class TestParseAlbumReadme:
         assert '_error' not in result
         assert result['explicit'] is True
 
+    def test_suno_workspace_block(self, tmp_path):
+        """The frontmatter's suno_workspace block names the Suno workspace holding the album's takes."""
+        path = tmp_path / "README.md"
+        path.write_text(
+            '---\ntitle: "Album"\nsuno_workspace:  # set by /generate\n'
+            '  id: "be7f57b5-0cef-4769-ab0e-44b4861bd895"\n  name: "Album"\n---\n\n# Album\n',
+            encoding='utf-8',
+        )
+        result = parse_album_readme(path)
+        assert result['suno_workspace'] == {
+            'id': 'be7f57b5-0cef-4769-ab0e-44b4861bd895', 'name': 'Album',
+        }
+
+    @pytest.mark.parametrize("frontmatter", [
+        'title: "Album"\n',                                        # no block at all
+        'title: "Album"\nsuno_workspace:\n  id: ""\n  name: ""\n',  # the template's empty block
+        'title: "Album"\nsuno_workspace:\n',                       # block with nothing under it
+        'title: "Album"\nsuno_workspace: "not a mapping"\n',
+        'title: "Album"\nsuno_workspace:\n  name: "Album"\n',     # name without an id
+    ])
+    def test_suno_workspace_absent_or_empty_is_none(self, tmp_path, frontmatter):
+        path = tmp_path / "README.md"
+        path.write_text(f'---\n{frontmatter}---\n\n# Album\n', encoding='utf-8')
+        result = parse_album_readme(path)
+        assert '_error' not in result
+        assert result['suno_workspace'] is None
+
+    def test_suno_playlist_block(self, tmp_path):
+        """The album's playlist of approved takes is recorded the same way as its workspace."""
+        path = tmp_path / "README.md"
+        path.write_text(
+            '---\ntitle: "Album"\nsuno_playlist:\n'
+            '  id: "dfb303aa-74b1-41f3-9771-48a69bdd43ed"\n  name: "Album"\n---\n\n# Album\n',
+            encoding='utf-8',
+        )
+        result = parse_album_readme(path)
+        assert result['suno_playlist'] == {'id': 'dfb303aa-74b1-41f3-9771-48a69bdd43ed', 'name': 'Album'}
+        assert result['suno_workspace'] is None
+
+    def test_suno_playlist_absent_is_none(self, tmp_path):
+        path = tmp_path / "README.md"
+        path.write_text('---\ntitle: "Album"\n---\n\n# Album\n', encoding='utf-8')
+        assert parse_album_readme(path)['suno_playlist'] is None
+
+    def test_suno_workspace_id_without_name(self, tmp_path):
+        path = tmp_path / "README.md"
+        path.write_text(
+            '---\ntitle: "Album"\nsuno_workspace:\n  id: be7f57b5-0cef-4769-ab0e-44b4861bd895\n---\n',
+            encoding='utf-8',
+        )
+        assert parse_album_readme(path)['suno_workspace'] == {
+            'id': 'be7f57b5-0cef-4769-ab0e-44b4861bd895', 'name': '',
+        }
+
     def test_tracklist_parsing(self):
         path = FIXTURES_DIR / "album-readme.md"
         result = parse_album_readme(path)
@@ -128,8 +182,9 @@ class TestParseAlbumReadme:
     def test_tracks_completed_count(self):
         path = FIXTURES_DIR / "album-readme.md"
         result = parse_album_readme(path)
-        # Final (1) + Generated (1) = 2 completed
-        assert result['tracks_completed'] == 2
+        # Only Final counts, as in the indexer; this pinned Final (1) +
+        # Generated (1) = 2 (#683).
+        assert result['tracks_completed'] == 1
 
     def test_nonexistent_file(self):
         path = FIXTURES_DIR / "does-not-exist.md"
@@ -294,6 +349,106 @@ class TestParseTrackFile:
         result = parse_track_file(path)
         assert '_error' not in result
         assert result['explicit'] is True
+
+
+class TestParseTrackFadeOut:
+    """The Fade Out row: the seconds of fade mastering adds, or no fade."""
+
+    @staticmethod
+    def _parse(tmp_path, value):
+        rows = ["| **Title** | Paper Boats |", "| **Status** | In Progress |"]
+        if value is not None:
+            rows.append(f"| **Fade Out** | {value} |")
+        path = tmp_path / "01-paper-boats.md"
+        path.write_text(
+            "# Paper Boats\n\n## Track Details\n\n| Attribute | Detail |\n"
+            "|-----------|--------|\n" + "\n".join(rows) + "\n",
+            encoding="utf-8",
+        )
+        result = parse_track_file(path)
+        assert '_error' not in result
+        return result
+
+    @pytest.mark.parametrize("value, seconds", [
+        ("3s", 3.0),
+        ("5s", 5.0),
+        ("3.0", 3.0),
+        ("5 seconds", 5.0),
+        ("8s (loops toward silence)", 8.0),
+        ("12s (long, unresolved — the tune must not land)", 12.0),
+    ])
+    def test_seconds_at_the_start_are_the_fade(self, tmp_path, value, seconds):
+        assert self._parse(tmp_path, value)["fade_out"] == seconds
+
+    @pytest.mark.parametrize("value", [
+        "—", "–", "-", "0", "0s", "0s (hard punk ending)",
+        "None", "None — it stops", "No", "No (seamless loop)", "N/A",
+        # A number later in the text is not a fade: this used to fade 1 s.
+        "No (loops to track 1)",
+        "fade slowly",
+    ])
+    def test_anything_else_means_no_fade(self, tmp_path, value):
+        result = self._parse(tmp_path, value)
+        assert "fade_out" in result
+        assert result["fade_out"] is None
+
+    def test_no_row_leaves_it_unset(self, tmp_path):
+        """Unset is "never said", so mastering applies the default; None is "no fade"."""
+        assert "fade_out" not in self._parse(tmp_path, None)
+
+    def test_a_blank_row_leaves_it_unset(self, tmp_path):
+        assert "fade_out" not in self._parse(tmp_path, "")
+
+
+
+class TestParseReleaseCodes:
+    """ISRC (track) and UPC (album) in frontmatter, once a distributor assigned them."""
+
+    @staticmethod
+    def _track(tmp_path, isrc_line):
+        path = tmp_path / "01-harbor.md"
+        path.write_text(f"---\ntitle: Harbor\n{isrc_line}---\n\n# Harbor\n", encoding="utf-8")
+        return parse_track_file(path)
+
+    @staticmethod
+    def _album(tmp_path, upc_line):
+        path = tmp_path / "README.md"
+        path.write_text(f"---\ntitle: Paper Boats\n{upc_line}---\n\n# Paper Boats\n", encoding="utf-8")
+        return parse_album_readme(path)
+
+    @pytest.mark.parametrize("line, expected", [
+        ('isrc: "US-ABC-23-00001"\n', "USABC2300001"),
+        ('isrc: "qzabc2000001"\n', "QZABC2000001"),
+        ('isrc: "QZ ABC 20 00001"\n', "QZABC2000001"),
+    ])
+    def test_an_isrc_is_stored_compact(self, tmp_path, line, expected):
+        assert self._track(tmp_path, line)["isrc"] == expected
+
+    @pytest.mark.parametrize("line", ['isrc: ""\n', 'isrc: "pending"\n', 'isrc: "US-ABC-23"\n', ""])
+    def test_no_isrc_or_not_an_isrc_leaves_it_unset(self, tmp_path, line):
+        assert "isrc" not in self._track(tmp_path, line)
+
+    @pytest.mark.parametrize("line, expected", [
+        ('upc: "123456789012"\n', "123456789012"),
+        ('upc: "1234567890128"\n', "1234567890128"),
+        ("upc: 123456789012\n", "123456789012"),  # unquoted, YAML reads a number
+        ('upc: "1234-5678-9012"\n', "123456789012"),
+    ])
+    def test_a_upc_is_stored_as_digits(self, tmp_path, line, expected):
+        assert self._album(tmp_path, line)["upc"] == expected
+
+    @pytest.mark.parametrize("line", ['upc: ""\n', 'upc: "12345"\n', 'upc: "TBD"\n', ""])
+    def test_no_upc_or_not_a_upc_leaves_it_unset(self, tmp_path, line):
+        assert "upc" not in self._album(tmp_path, line)
+
+    def test_the_rules_are_public_for_other_readers(self):
+        """The release kit applies the same rules to the codes it shows."""
+        from tools.state.parsers import normalize_isrc, normalize_upc
+
+        assert normalize_isrc("us-abc-23-00001") == "USABC2300001"
+        assert normalize_isrc("pending") is None
+        assert normalize_upc(123456789012) == "123456789012"
+        assert normalize_upc("TBD") is None
 
 
 class TestParseIdeasFile:
@@ -554,9 +709,11 @@ class TestNormalizeStatus:
         assert _normalize_status('FINAL') == 'Final'
 
     def test_trailing_content(self):
+        # #679 item 5: a status is matched whole, never by prefix — trailing
+        # content keeps the value as written, so no gate takes it for a status.
         from tools.state.parsers import _normalize_status
-        assert _normalize_status('In Progress (started 2026-01-01)') == 'In Progress'
-        assert _normalize_status('Complete - all tracks done') == 'Complete'
+        assert _normalize_status('In Progress (started 2026-01-01)') == 'In Progress (started 2026-01-01)'
+        assert _normalize_status('Complete - all tracks done') == 'Complete - all tracks done'
 
     def test_empty_returns_unknown(self):
         from tools.state.parsers import _normalize_status
@@ -748,6 +905,33 @@ class TestFrontmatterEdgeCases:
         result = parse_frontmatter(text)
         assert '_error' in result
         assert 'Invalid YAML' in result['_error']
+
+    @pytest.mark.parametrize("closing", ["---\r", "--- ", "---\t  "], ids=["crlf", "space", "tab"])
+    def test_closing_delimiter_with_trailing_whitespace(self, closing):
+        """A Windows line ending or trailing spaces after --- still close the block."""
+        text = f'---\ntitle: Paper Boats\nexplicit: true\n{closing}\n\n# Paper Boats\n'
+        assert parse_frontmatter(text) == {'title': 'Paper Boats', 'explicit': True}
+
+    def test_crlf_frontmatter(self):
+        text = '---\r\ntitle: Paper Boats\r\nrelease_date: 2026-02-01\r\n---\r\n\r\n# Paper Boats\r\n'
+        result = parse_frontmatter(text)
+        assert result['title'] == 'Paper Boats'
+        assert str(result['release_date']) == '2026-02-01'
+
+    def test_readme_with_trailing_space_after_closing_delimiter(self, tmp_path):
+        """A README whose closing --- has a trailing space keeps its frontmatter."""
+        readme = tmp_path / "README.md"
+        readme.write_text(
+            '---\ntitle: "Paper Boats"\nrelease_date: "2026-02-01"\nexplicit: true\n--- \n\n'
+            '# Paper Boats\n\n## Album Details\n\n| Attribute | Detail |\n'
+            '|-----------|--------|\n| **Status** | Concept |\n',
+            encoding='utf-8',
+        )
+        result = parse_album_readme(readme)
+        assert '_warning' not in result
+        assert result['title'] == 'Paper Boats'
+        assert result['release_date'] == '2026-02-01'
+        assert result['explicit'] is True
 
     def test_frontmatter_yaml_none(self):
         """When yaml module is None, returns _error."""
@@ -1130,35 +1314,18 @@ class TestNormalizeStatusEdgeCases:
     """Additional edge cases for _normalize_status()."""
 
     def test_greedy_prefix_concepts_of_art(self):
-        """'concepts of modern art' should NOT match 'Concept'.
-
-        Documents known greedy-prefix behavior: startswith('concept')
-        matches any string beginning with 'concept'.
-        """
-        result = _normalize_status('concepts of modern art')
-        # Current behavior: greedy prefix match returns 'Concept'
-        # This documents the bug — the prefix matching is too loose
-        assert result == 'Concept'
+        """'concepts of modern art' does NOT match 'Concept' (#679 item 5:
+        the prefix bug this test used to document is fixed)."""
+        assert _normalize_status('concepts of modern art') == 'concepts of modern art'
 
     def test_greedy_prefix_generated_report(self):
-        """'generated report' matches 'Generated' due to greedy prefix.
+        """'generated report' does NOT match 'Generated' (#679 item 5)."""
+        assert _normalize_status('generated report') == 'generated report'
 
-        Documents known behavior: any string starting with 'generated'
-        maps to 'Generated'.
-        """
-        result = _normalize_status('generated report')
-        assert result == 'Generated'
-
-    def test_whitespace_only_returns_empty(self):
-        """Whitespace-only input returns empty string.
-
-        Documents current behavior: '   '.strip() -> '' which doesn't
-        match any key, and falls through to return '' (not 'Unknown').
-        Only None and '' (before strip) return 'Unknown' via the
-        `if not raw` guard.
-        """
-        assert _normalize_status('   ') == ''
-        assert _normalize_status('\t\n') == ''
+    def test_whitespace_only_returns_unknown(self):
+        """Whitespace-only input is blank: 'Unknown', like '' and None (#679 item 5)."""
+        assert _normalize_status('   ') == 'Unknown'
+        assert _normalize_status('\t\n') == 'Unknown'
 
     def test_leading_trailing_whitespace(self):
         """Leading/trailing whitespace is stripped before matching."""
@@ -1562,7 +1729,9 @@ class TestSourcesVerifiedEdgeCases:
         assert result['sources_verified'] == 'Verified'
 
     def test_verified_with_extra_text(self, tmp_path):
-        """'verified by human' is recognized via startswith."""
+        """'Verified by human reviewer' is not plain Verified: kept as written,
+        so the Sources Verified gate blocks it (#679 item 1 — only Verified,
+        with or without a date, or N/A pass)."""
         track = tmp_path / "01-track.md"
         track.write_text("""# Track
 
@@ -1577,10 +1746,11 @@ class TestSourcesVerifiedEdgeCases:
 | **Sources Verified** | Verified by human reviewer |
 """)
         result = parse_track_file(track)
-        assert result['sources_verified'] == 'Verified'
+        assert result['sources_verified'] == 'Verified by human reviewer'
 
     def test_verified_with_malformed_date(self, tmp_path):
-        """Date regex doesn't match malformed date; returns plain 'Verified'."""
+        """A month-first date is still a date: Verified, date kept (#679 item 1:
+        Verified with any date passes)."""
         track = tmp_path / "01-track.md"
         track.write_text("""# Track
 
@@ -1595,11 +1765,10 @@ class TestSourcesVerifiedEdgeCases:
 | **Sources Verified** | ✅ Verified (01-15-2026) |
 """)
         result = parse_track_file(track)
-        # Date format is wrong (MM-DD-YYYY instead of YYYY-MM-DD), regex won't match
-        assert result['sources_verified'] == 'Verified'
+        assert result['sources_verified'] == 'Verified (01-15-2026)'
 
     def test_verified_with_partial_date(self, tmp_path):
-        """Partial date '(2026-01)' doesn't match YYYY-MM-DD format."""
+        """A year-month date is a date too: Verified, date kept (#679 item 1)."""
         track = tmp_path / "01-track.md"
         track.write_text("""# Track
 
@@ -1614,7 +1783,7 @@ class TestSourcesVerifiedEdgeCases:
 | **Sources Verified** | ✅ Verified (2026-01) |
 """)
         result = parse_track_file(track)
-        assert result['sources_verified'] == 'Verified'
+        assert result['sources_verified'] == 'Verified (2026-01)'
 
     def test_pending_capitalized_no_emoji(self, tmp_path):
         """'Pending' (capitalized, no emoji) is recognized."""
@@ -1768,14 +1937,11 @@ This file contains album ideas. Use this template.
 class TestNormalizeStatusBoundary:
     """Boundary conditions for _normalize_status."""
 
-    def test_whitespace_only_returns_empty_not_unknown(self):
-        """Whitespace-only input passes 'if not raw' but strips to empty string."""
-        # '   ' is truthy, so it passes the first guard
-        # After strip, it's '' which doesn't match any key or prefix
-        # Falls through to return '' (not 'Unknown')
-        assert _normalize_status('   ') == ''
-        assert _normalize_status('\t') == ''
-        assert _normalize_status('\n') == ''
+    def test_whitespace_only_returns_unknown(self):
+        """Whitespace-only input is blank, so 'Unknown' (#679 item 5)."""
+        assert _normalize_status('   ') == 'Unknown'
+        assert _normalize_status('\t') == 'Unknown'
+        assert _normalize_status('\n') == 'Unknown'
 
     def test_tab_separated_status(self):
         """Status with tab characters is stripped properly."""
@@ -2236,3 +2402,80 @@ class TestParseAlbumReadmeMastering:
                 f"Malformed mastering value {malformed!r} should collapse to {{}}, "
                 f"got {result['mastering']!r}"
             )
+
+
+# =============================================================================
+# #679 items 1 and 5 — statuses and Sources Verified match whole values only
+# =============================================================================
+
+
+_STRICT_TRACK = """# Track
+
+## Track Details
+
+| Attribute | Detail |
+|-----------|--------|
+| **Title** | Test |
+| **Status** | {status} |
+| **Sources Verified** | {sources} |
+"""
+
+
+class TestStatusMatchesWholeValue:
+    """#679 item 5: no prefix matching; decoration is ignored."""
+
+    @pytest.mark.parametrize("raw", [
+        "Finalizing", "Final mix pending", "Released soon", "Complete-ish",
+        "Generated (2 of 3)", "In Progress?", "[Final]",
+    ])
+    def test_prefix_is_not_the_status(self, raw):
+        assert _normalize_status(raw) == raw
+
+    @pytest.mark.parametrize("raw,expected", [
+        ("✅ Final", "Final"), ("**Final**", "Final"), ("Final   ", "Final"),
+        ("`Generated`", "Generated"), ("_In Progress_", "In Progress"),
+        ("✅ **Complete**", "Complete"), ("In  Progress", "In Progress"),
+    ])
+    def test_decoration_is_ignored(self, raw, expected):
+        assert _normalize_status(raw) == expected
+
+    def test_track_file_with_a_prefix_status_is_not_final(self, tmp_path):
+        track = tmp_path / "01-track.md"
+        track.write_text(_STRICT_TRACK.format(status="Final mix pending", sources="N/A"))
+        assert parse_track_file(track)["status"] == "Final mix pending"
+
+
+class TestSourcesVerifiedClearsOnlyVerifiedOrNA:
+    """#679 item 1: only Verified (any date, any decoration) and N/A clear a track."""
+
+    @pytest.mark.parametrize("raw", [
+        "Not verified", "Unverified", "⏳ Pending", "[Pending]", "TBD",
+        "Partially verified", "⚠️ Needs re-check", "Verified, 2 still pending",
+        "Verified (pending)", "❌ Pending", "Pending verification", "N/A (fiction)",
+    ])
+    def test_blocks(self, tmp_path, raw):
+        from tools.state.parsers import sources_verified_cleared
+
+        track = tmp_path / "01-track.md"
+        track.write_text(_STRICT_TRACK.format(status="In Progress", sources=raw))
+        parsed = parse_track_file(track)["sources_verified"]
+        assert not sources_verified_cleared(parsed), (raw, parsed)
+        assert not sources_verified_cleared(raw)
+
+    @pytest.mark.parametrize("raw,expected", [
+        ("✅ Verified (2026-01-15)", "Verified (2026-01-15)"),
+        ("**Verified**", "Verified"),
+        ("Verified", "Verified"),
+        ("verified 2026-01-15", "Verified (2026-01-15)"),
+        ("✅ **Verified** (Jan 15, 2026)", "Verified (Jan 15, 2026)"),
+        ("N/A", "N/A"),
+        ("**n/a**", "N/A"),
+    ])
+    def test_passes(self, tmp_path, raw, expected):
+        from tools.state.parsers import sources_verified_cleared
+
+        track = tmp_path / "01-track.md"
+        track.write_text(_STRICT_TRACK.format(status="In Progress", sources=raw))
+        parsed = parse_track_file(track)["sources_verified"]
+        assert parsed == expected
+        assert sources_verified_cleared(parsed)

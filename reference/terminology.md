@@ -24,7 +24,7 @@ Comprehensive reference for terms used in the bitwize-music plugin. Alphabetized
 | Term | Definition | Example |
 |------|------------|---------|
 | **7 Planning Phases** | Structured planning process required before writing lyrics: Foundation, Concept Deep Dive, Sonic Direction, Structure Planning, Album Art, Practical Details, Confirmation. | "Phase 3: What are the sonic inspirations?" |
-| **Album Completion Checklist** | Final checklist before release covering all tracks Final, album art, mastering, metadata, and platform uploads. | See CLAUDE.md "Album Completion Checklist" |
+| **Album Completion Checklist** | Final checklist before release covering all tracks Final, album art, mastering, metadata, and platform uploads. | See `reference/workflows/release-procedures.md` "Verify Completion Checklist" |
 | **Album Status** | Lifecycle state of an album: Concept, Research Complete, Sources Verified, In Progress, Complete, Released. | `Status: In Progress` in album README |
 | **Generation Log** | Table in each track file logging Suno generation attempts with date, model, result URL, notes, and keeper rating. | `| 2 | 2025-12-03 | v6 | [Listen](url) | Boosted vocals | ✓ |` |
 | **Human Verification** | Required manual review confirming captured sources are accurate before using them in lyrics. For true-story albums only. | Status changes from `Pending` to `Verified (2025-01-15)` |
@@ -59,7 +59,7 @@ Comprehensive reference for terms used in the bitwize-music plugin. Alphabetized
 | **Suno Link** | URL to a generated track on Suno. Stored in track files after generation. | `https://suno.com/song/abc123` |
 | **Suno Studio** | Generative audio workstation (Premier plan) with multitrack editing, stem controls, MIDI export, and Sample to Song. | Timeline-based editing with AI generation |
 | **Top-Anchor Approach** | Starting Suno prompts with vocal description before lyrics for better voice consistency. | Put `"Female pop vocalist, breathy"` first |
-| **v6 (model family)** | The current Suno model generation — v6, v6-wild, v6-mini, plus Custom Models. Earlier generations were retired on 2026-09-09. | See [reference/suno/models.md](/reference/suno/models.md) |
+| **v6 (model family)** | The current Suno model generation — v6.1, v6.1-wild, v6, v6-wild, v6-mini, plus Custom Models. v6.1 (2026-12-14) is an update to v6 and the plugin's default; earlier generations were retired on 2026-09-09. | See [reference/suno/models.md](/reference/suno/models.md) |
 | **Voice Tags** | Descriptors in style prompts that control vocal delivery. | `breathy, raspy, powerful, intimate, gravelly` |
 
 ---
@@ -171,14 +171,14 @@ Variables used in documentation that resolve from config:
 | **EQ** | Equalization | Adjusting frequency balance |
 | **LUFS** | Loudness Units Full Scale | Perceived loudness measurement |
 | **QA** | Quality Assurance | Review process before release |
-| **v6** | The current Suno model generation (v6, v6-wild, v6-mini). Earlier generations retired 2026-09-09. | See [reference/suno/models.md](/reference/suno/models.md) |
+| **v6** | The current Suno model generation (v6.1, v6.1-wild, v6, v6-wild, v6-mini). Earlier generations retired 2026-09-09. | See [reference/suno/models.md](/reference/suno/models.md) |
 | **WAV** | Waveform Audio File | Uncompressed audio format |
 
 ---
 
 ## See Also
 
-- [CLAUDE.md](/CLAUDE.md) - Main workflow instructions
+- [reference/plugin-rules.md](/reference/plugin-rules.md) - The workflow rules every session gets
 - [skills/help/SKILL_GLOSSARY.md](/skills/help/SKILL_GLOSSARY.md) - Quick glossary in help skill
 - [reference/suno/best-practices.md](/reference/suno/best-practices.md) - Suno prompting guide
 - [reference/suno/models.md](/reference/suno/models.md) - Suno model catalog

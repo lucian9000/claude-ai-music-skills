@@ -2,7 +2,7 @@
 # bitwize-music Plugin Configuration
 # =============================================================================
 #
-# QUICK START — Only 3 required fields:
+# QUICK START — Only 4 required fields:
 #
 #   artist:
 #     name: "your-artist-name"
@@ -12,7 +12,7 @@
 #     documents_root: "~/music-projects/documents"
 #
 # That's it! Everything else below is optional. Copy this file to
-# ~/.bitwize-music/config.yaml and fill in the 3 fields above.
+# ~/.bitwize-music/config.yaml and fill in the four fields above.
 #
 # =============================================================================
 #
@@ -125,6 +125,15 @@ artist:
   #
   # label: "Your Label"
 
+  # ---------------------------
+  # legal_name [optional]
+  # ---------------------------
+  # Your real name, for songwriter credits: DistroKid asks for it on every
+  # track, and SoundCloud has a Composer field. Used by
+  # /bitwize-music:release-kit. Kept here, out of the content repo.
+  #
+  # legal_name: "Your Legal Name"
+
 
 # =============================================================================
 # PATHS [REQUIRED]
@@ -141,7 +150,7 @@ artist:
 # Wrong: {audio_root}/my-album/
 # Right: {audio_root}/artists/bitwize/albums/hip-hop/my-album/
 #
-# PLATFORM-SPECIFIC EXAMPLES:
+# Examples: workspace paths by platform
 #
 # macOS:
 #   content_root: "~/Music/bitwize-music"
@@ -195,7 +204,7 @@ paths:
   # ---------------------------
   # audio_root [REQUIRED]
   # ---------------------------
-  # Where mastered audio files and album art go.
+  # Choose a writable directory for audio imports, masters and album art.
   # Contains large binary files (WAV, PNG) - typically NOT in git.
   #
   # Structure created (mirrors content structure):
@@ -249,7 +258,9 @@ paths:
   # Directory for override files that customize skills and workflows.
   # Default (if omitted): {content_root}/overrides
   #
-  # See config/README.md for the full list of override files and examples.
+  # Example: overrides: "~/music-projects/overrides"
+  # Put CLAUDE.md and suno-preferences.md here to customize the workflow.
+  # See config/README.md for the full list of override files.
   #
   overrides: "~/music-projects/overrides"
 
@@ -260,6 +271,7 @@ paths:
   # Managed by /bitwize-music:album-ideas skill.
   #
   # Default (if omitted): {content_root}/IDEAS.md
+  # Example: ideas_file: "~/music-projects/ideas/backlog.md"
   #
   # If the file doesn't exist, the skill creates it with a template.
   # Great for capturing inspiration before committing to a full album.
@@ -295,13 +307,13 @@ urls:
   # Primary platforms
   soundcloud: "https://soundcloud.com/your-artist"
 
-  # Streaming platforms (uncomment and fill in as needed)
+  # Examples: streaming platforms (uncomment and fill in as needed)
   # spotify: "https://open.spotify.com/artist/your-spotify-id"
   # apple_music: "https://music.apple.com/us/artist/your-artist/123456789"
   # bandcamp: "https://your-artist.bandcamp.com"
   # youtube_music: "https://music.youtube.com/channel/your-channel-id"
 
-  # Social platforms
+  # Examples: social platforms
   # youtube: "https://youtube.com/@your-artist"
   # twitter: "https://x.com/your-artist"
   # instagram: "https://instagram.com/your-artist"
@@ -309,6 +321,19 @@ urls:
 
   # Other platforms
   # linktree: "https://linktr.ee/your-artist"
+
+
+# =============================================================================
+# RELEASE [optional]
+# =============================================================================
+# Your standard answers for upload forms, used by /bitwize-music:release-kit.
+
+# release:
+#   # What you tick on DistroKid's AI question, word for word as you want it
+#   # shown on the kit page. [] means no AI.
+#   ai_disclosure: ["Vocals", "Instrumental", "Composition", "Lyrics"]
+#   # The release language (default: English).
+#   language: "English"
 
 
 # =============================================================================
@@ -326,7 +351,7 @@ generation:
   # Default (if omitted): suno
   #
   # Currently supported:
-  #   suno    - Suno, v6 model family (default, recommended)
+  #   suno    - Suno, v6.1 and the v6 models (default, recommended)
   #
   # Future support planned:
   #   udio    - Udio
@@ -398,6 +423,141 @@ generation:
   #   additional_genres: ["americana", "bluegrass"]
   #
   # additional_genres: []
+
+  # ---------------------------
+  # listen_mode [optional]
+  # ---------------------------
+  # How /bitwize-music:listen auditions Suno takes by default.
+  #
+  # Default (if omitted): browser
+  #
+  # Options:
+  #   browser        - Open the song's suno.com page in your web browser. Free
+  #                    and unlimited.
+  #   iterm2_browser - Open Suno's compact player for each take in iTerm2 panes
+  #                    beside the session, so you never leave the terminal
+  #                    window. Free and unlimited. Needs macOS, iTerm2 3.6 or
+  #                    later and iTerm2's Browser Plugin
+  #                    (https://iterm2.com/browser-plugin.html). Anywhere else
+  #                    the takes open in your web browser instead.
+  #   terminal       - Play the take in the terminal. Suno offers no free audio
+  #                    feed for this, so the first play of a song downloads it
+  #                    and uses one Suno download credit. Later plays, and the
+  #                    WAV import of that song, are free.
+  #
+  # Any of them can be chosen for one run:
+  #   /bitwize-music:listen <album> <track> --browser | --iterm2 | --terminal
+  #
+  # listen_mode: browser
+
+  # ---------------------------
+  # listen_browser [optional]
+  # ---------------------------
+  # The web browser listen_mode `browser` opens song pages in.
+  #
+  # Default (if omitted): your system's default browser
+  #
+  # Options:
+  #   default        - The system's default browser.
+  #   An app name    - As macOS shows it: Firefox, Google Chrome, Safari, Arc...
+  #                    (elsewhere, a name Python's webbrowser knows: firefox,
+  #                    chrome...).
+  #   A path         - An app on macOS (/Applications/Firefox Developer
+  #                    Edition.app), or the browser's program elsewhere.
+  #
+  # If it can't be opened, the default browser opens instead and the skill
+  # says so. Not iTerm2: for panes, use listen_mode: iterm2_browser.
+  #
+  # One run can name another:
+  #   /bitwize-music:listen <album> <track> --browser Safari
+  #
+  # listen_browser: default
+
+  # ---------------------------
+  # listen_confirm_download [optional]
+  # ---------------------------
+  # Whether to ask before a terminal audition spends a download credit.
+  # Only matters when takes are played in the terminal (listen_mode: terminal,
+  # or --terminal on a single run).
+  #
+  # Default (if omitted): true
+  #
+  # Set to false as a standing approval: the skill stops asking and only
+  # reports the download credits used and left.
+  #
+  # listen_confirm_download: true
+
+  # ---------------------------
+  # studio_browser [optional]
+  # ---------------------------
+  # The browser /bitwize-music:import-audio --from-suno opens Suno Studio in
+  # once your download credits run out (Studio comes with Premier). You select
+  # the song's whole waveform there and click Download .WAV; the skill picks
+  # the file up from your Downloads folder.
+  #
+  # Default (if omitted): your system's default browser
+  #
+  # Takes the same values as listen_browser: default, an app name as macOS
+  # shows it (Firefox, Google Chrome, Safari...) or a path to one.
+  # If it can't be opened, the default browser opens instead and the skill
+  # says so. iTerm2 is refused: its browser can't save Studio's downloads.
+  # This doesn't change how /bitwize-music:listen opens takes: that stays
+  # listen_mode, and iterm2_browser panes work fine for listening.
+  #
+  # One run can name another:
+  #   /bitwize-music:import-audio --from-suno <album> <track> --browser Safari
+  #
+  # studio_browser: Firefox
+
+  # ---------------------------
+  # suno_mcp_reminder [optional]
+  # ---------------------------
+  # When no Suno MCP server is registered, session start shows how to add one
+  # (claude mcp add --transport http suno https://api.suno.com/mcp, then /mcp
+  # to sign in). Set to false if you use the clipboard flow on purpose and do
+  # not want the reminder; session start then says only "Suno: not connected".
+  #
+  # Default (if omitted): true
+  #
+  # suno_mcp_reminder: true
+
+  # ---------------------------
+  # suno_workspaces [optional]
+  # ---------------------------
+  # With Suno's MCP server connected, /bitwize-music:generate files each
+  # album's takes in a Suno workspace of its own, created at the album's first
+  # generation and recorded in the album README. Stems from a split go there
+  # too. Set to false to leave songs loose in My Songs instead.
+  #
+  # Default (if omitted): true
+  #
+  # suno_workspaces: true
+
+  # ---------------------------
+  # take_check [optional]
+  # ---------------------------
+  # After /bitwize-music:generate makes two takes, ask Suno's listening agent
+  # whether each one sings the lyrics as written and matches the tempo, voice
+  # and exclusions, and show a short report while you listen. Free; takes
+  # about a minute; advisory only. Set to false to skip it; you can still run
+  # /bitwize-music:check-take yourself.
+  #
+  # Default (if omitted): true
+  #
+  # take_check: true
+
+  # ---------------------------
+  # like_keeper [optional]
+  # ---------------------------
+  # When you approve a take, also like it on suno.com, so your keepers are
+  # easy to find there (Liked Songs). Rejected takes are never disliked:
+  # that rating is yours to give. Needs Suno's MCP server. Set to false to
+  # leave likes alone, for example if you use them to steer Suno's
+  # Personalize setting.
+  #
+  # Default (if omitted): true
+  #
+  # like_keeper: true
 
 
 # =============================================================================
@@ -489,20 +649,6 @@ generation:
 
 sheet_music:
   # ---------------------------
-  # enabled [optional]
-  # ---------------------------
-  # Master switch for sheet music pipeline.
-  # Set false to disable sheet music generation entirely.
-  # When false, sheet-music-publisher skill will skip gracefully.
-  #
-  # Default (if omitted): true
-  #
-  # Set to false if you don't have AnthemScore/MuseScore installed
-  # and don't want sheet music features offered.
-  #
-  enabled: true
-
-  # ---------------------------
   # page_size
   # ---------------------------
   # Page size for PDF songbooks.
@@ -536,6 +682,89 @@ sheet_music:
   #   footer_url: "https://your-artist.com"
   #
   # footer_url: "https://www.your-website.com"
+
+
+# =============================================================================
+# ALBUM ART [optional]
+# =============================================================================
+# Settings for /bitwize-music:album-art-director.
+# The art director always designs the cover and writes the image prompt.
+# This section decides who turns that prompt into a picture.
+#
+# Skip this section to keep making the image yourself.
+
+artwork:
+  # ---------------------------
+  # generator [optional]
+  # ---------------------------
+  # Who makes the cover image once you have approved the prompt.
+  #
+  # Options:
+  #   manual - You do. Take the prompt to the image tool you use (ChatGPT,
+  #            Midjourney, ...), download the result, and file it with
+  #            /bitwize-music:import-art.
+  #   codex  - Your installed Codex CLI does, with its built-in image tool.
+  #            The plugin saves the candidates beside the album's audio, opens
+  #            them for you to look at, and files the one you choose.
+  #   suno   - Suno's image tool does, through Suno's MCP server. The plugin
+  #            saves the two candidates the same way and files the one you
+  #            choose.
+  #
+  # REQUIREMENTS for codex:
+  #   - The Codex CLI on your PATH (or set codex_path below)
+  #   - `codex login` done with a ChatGPT account
+  #
+  # COST for codex: each candidate is one image from that ChatGPT plan's
+  # allowance, plus about a minute of Codex usage. You are told the cost and
+  # asked before any image is made.
+  #
+  # Codex returns a 1254x1254 image. The one you choose is enlarged to
+  # 3000x3000 for distribution, which adds size but no detail.
+  #
+  # REQUIREMENTS for suno:
+  #   - Suno's MCP server connected and signed in (see
+  #     reference/suno/mcp-api-mapping.md), on a sign-in that includes Visuals
+  #
+  # COST for suno: Visuals credits, a balance of their own on your Suno
+  # account. One run makes two images. You are told the exact price and asked
+  # before any image is made. Measured with the Fast model: 1 credit for two
+  # 1024x1024 images.
+  #
+  # Default (if omitted): manual
+  #
+  generator: manual
+
+  # ---------------------------
+  # candidates [optional]
+  # ---------------------------
+  # How many candidates one run makes (codex only), from 1 to 4.
+  # Each is a separate image.
+  #
+  # Default (if omitted): 1
+  #
+  candidates: 1
+
+  # ---------------------------
+  # codex_path [optional]
+  # ---------------------------
+  # Full path to the Codex CLI, for when it is not on the PATH the plugin
+  # sees.
+  #
+  # Default (if omitted): found on PATH, then in ~/.local/bin and the like
+  #
+  # codex_path: "~/.local/bin/codex"
+
+  # ---------------------------
+  # suno_model [optional]
+  # ---------------------------
+  # The image model Suno uses (suno only). Suno's price list names image-1
+  # (Fast), image-2 (Standard) and image-4 (Max), cheapest first.
+  #
+  # Default (if omitted): Suno's own default, image-4 when this was written.
+  # A value that is not a model id stops the art plan with a message, so a
+  # typing mistake cannot fall through to the default model's price.
+  #
+  # suno_model: "image-1"
 
 
 # =============================================================================
@@ -751,6 +980,12 @@ sheet_music:
 #   - This block controls *delivery-target* parameters (bit depth,
 #     sample rate, loudness, archival).
 #
+# The shipped genre presets never override delivery_bit_depth or
+# delivery_sample_rate: whatever you set here is what every master_album,
+# master_audio, fix_dynamic_track and master_with_reference run writes.
+# Only a per-genre output_bits / output_sample_rate you add yourself in
+# {overrides}/mastering-presets.yaml wins over this block.
+#
 # The mastering pipeline enforces streaming-safe targets by default:
 #   - 24-bit WAV at 96 kHz (Apple Hi-Res Lossless + Tidal Max eligibility)
 #   - -14 LUFS integrated loudness (Spotify / Apple / Tidal / YouTube)
@@ -818,17 +1053,18 @@ sheet_music:
 #   # AAC/Opus codecs generate intersample peaks above 0 dBFS, and a
 #   # -1.0 ceiling leaves enough headroom to stay under the codec gate.
 #   #
-#   # Per-genre opus-safe overrides (-1.5 dBTP for EDM/metal/trap) are
-#   # reserved for a later phase; set this value globally for now if
-#   # you want the tighter ceiling across all genres.
+#   # Opus-safe genres (trap, punk, metal, industrial, edm, dnb, dubstep,
+#   # hardstyle) tighten this to -1.5 dBTP. They never loosen it: a
+#   # ceiling of -2.0 here stays -2.0 on those genres too.
 #   #
 #   # true_peak_ceiling: -1.0
 #
 #   # ---------------------------
 #   # archival_enabled [optional, default: false]
 #   # ---------------------------
-#   # When true, master_album also writes a 32-bit float / 96 kHz
-#   # pre-downconvert master to
+#   # When true, master_album also writes a 32-bit float master at the
+#   # delivery sample rate, captured before dither and the bit-depth
+#   # downconvert, to
 #   # {audio_root}/artists/[artist]/albums/[genre]/[album]/archival/.
 #   # Intent: re-master without re-polishing stems (spec changes,
 #   # re-release with different targets). Adds ~1-2 GB per 12-track album.
@@ -853,22 +1089,28 @@ sheet_music:
 #   # adm_aac_encoder: aac
 #
 #   # ---------------------------
-#   # adm_validation_enabled [optional, default: false]
+#   # adm_validation_enabled — PER ALBUM ONLY, not read from this file
 #   # ---------------------------
-#   # When true, master_album runs the ADM (Apple Digital Masters)
-#   # validation stage — encodes each mastered track to AAC, decodes,
-#   # and scans for inter-sample peaks above the true-peak ceiling.
-#   # If clips are found, the adaptive retry loop tightens the ceiling
-#   # up to 2 additional times.
+#   # ADM (Apple Digital Masters) validation encodes each mastered track
+#   # to AAC, decodes it, and scans for inter-sample peaks above the
+#   # true-peak ceiling. If clips are found, the adaptive retry loop
+#   # tightens the ceiling up to 2 additional times.
+#   #
+#   # It is switched on in the album README's frontmatter, never here:
+#   #
+#   #   ---
+#   #   mastering:
+#   #     adm_validation_enabled: true
+#   #   ---
+#   #
+#   # Setting it in this file does nothing except make master_album warn
+#   # that the album's run skipped it. Default OFF.
 #   #
 #   # Cost: each cycle re-masters every track, so on a 10-track album
 #   # this adds ~10-12 minutes per cycle (up to ~30-36 min in the worst
-#   # case). Default OFF — opt in per album when preparing for Apple
-#   # Hi-Res Lossless / ADM submission, or when you need provable
-#   # zero-clip delivery. Normal streaming-target mastering doesn't
-#   # need it.
-#   #
-#   # adm_validation_enabled: false
+#   # case). Opt in per album when preparing for Apple Hi-Res Lossless /
+#   # ADM submission, or when you need provable zero-clip delivery.
+#   # Normal streaming-target mastering doesn't need it.
 
 
 # =============================================================================

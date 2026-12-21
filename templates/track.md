@@ -2,12 +2,22 @@
 title: "[Track Title]"
 track_number: 0
 instrumental: false
-explicit: false
+# Blank until decided: true or false, set with the Explicit row below once the
+# lyrics are checked (/bitwize-music:explicit-checker). Generation is blocked
+# while it is undecided.
+explicit:
 # Optional. Set only when this track's genre differs from the album's — it gives
 # the track its own lyrics word-count target (e.g. "hip-hop" on a pop album).
 # Omit and the track uses the album's. A musical descriptor, not a filing
 # location: unlike the album's genre it never forms part of a path.
 # genre: ""
+# Optional. Set true for a spoken-word track (a poem, a monologue, an interlude).
+# /bitwize-music:generate then sends the Lyrics Box to Suno's speech tool as a
+# script, spoken word for word, and the Style Box as delivery tags.
+# spoken: true
+# Optional. The track's ISRC, once your distributor has assigned one (DistroKid
+# shows it after the upload). master_album embeds it in the mastered WAV.
+# isrc: ""
 suno_url: ""
 sheet_music:
   pdf: ""
@@ -31,9 +41,16 @@ sheet_music:
 | **Explicit** | Yes / No |
 | **POV** | [Character/Perspective] |
 | **Role** | [Track's role in the album narrative] |
-| **Fade Out** | 5s |
+| **Fade Out** | 3s |
 | **Target Duration** | — |
 | **Sources Verified** | ❌ Pending |
+
+<!--
+FADE OUT: seconds of fade-out mastering adds to the end of the track (e.g. 3s, 8s).
+- 0, — or No = no fade: hard endings, cold stops, seamless loops
+- Only a number at the start counts: "No (loops to track 1)" means no fade
+- Without this row, mastering fades 3s
+-->
 
 <!--
 SOURCE VERIFICATION: Required for tracks with source material (quotes, real events, etc.)
@@ -41,7 +58,7 @@ SOURCE VERIFICATION: Required for tracks with source material (quotes, real even
 - ✅ Verified (DATE) = Human has checked all URLs, quotes, dates, names
 - N/A = Track has no external source material
 
-Human must verify BEFORE track moves to production. See CLAUDE.md for verification workflow.
+Human must verify BEFORE track moves to production. Verify with `/bitwize-music:verify-sources`.
 -->
 
 <!-- SOURCE-BASED TRACKS: Include these sections if track is based on external source material (quotes, articles, etc.). Delete if not applicable. -->
@@ -164,14 +181,14 @@ Space is not a constraint. Thoroughness is the priority.]
 | Attribute | Detail |
 |-----------|--------|
 | **Cover of** | [Original song, or the prior generation this reworks] |
-| **Source audio** | [Uploaded sample e.g. Splice / earlier Suno generation / — ] |
+| **Source audio** | [Song address on Suno, https://suno.com/song/… (needed to cover through /bitwize-music:generate) / uploaded sample e.g. Splice / — ] |
 | **Keeps** | [What carries over: topline melody, structure] |
 | **Reimagines** | [The new target genre/style the Cover shifts it into] |
-| **Audio Influence** | [Slider setting — higher hews closer to the source; shown only when audio is uploaded] |
+| **Audio Influence** | [0–100 — higher hews closer to the source, or to the Voice; shown only when audio is attached] |
 
 ### Voice Selection
 
-*The saved Voice applied to this track. Delete this subsection if no Voice is used. Upgrade older Voices with "Upgrade Voice to v6" before generating.*
+*The saved Voice applied to this track (`/bitwize-music:suno-voice` fills this in). Delete this subsection if no Voice is used. Upgrade older Voices with "Upgrade Voice to v6" before generating.*
 
 | Attribute | Detail |
 |-----------|--------|
@@ -213,15 +230,18 @@ Suno Inputs below with the destination genre/mood, then note here what to preser
 ### Generation Settings
 *Set these in Suno's Advanced Mode → More Options. Keep Variety Off so the Style Box above is used verbatim.*
 
-<!-- Allowed values — Model: v6 | v6-wild | v6-mini | Custom: <name>  (catalog: reference/suno/models.md)
+<!-- Allowed values — Model: v6.1 | v6.1-wild | v6 | v6-wild | v6-mini | Custom: <name>  (catalog: reference/suno/models.md)
      Variety: Off | Normal | High | Extra | Max   (Off = "Exact style"; anything higher rewrites the Style Box)
      Max Mode: On | Off   (2× credits; On for tracks over ~2:00, covers, Voices)
-     Vocal Gender: Male | Female | —   Duration: Auto | m:ss (10 s–6:00)   Weirdness / Style Influence: 0–100
-     Audio Influence lives in the Cover / Voice Setup block (it only appears when audio is attached). -->
+     Vocal Gender: Male | Female | —   Weirdness / Style Influence: 0–100
+     Duration: Auto | m:ss. Range depends on where you generate: suno.com's slider takes 0:10–6:00;
+       through Suno's MCP server (/bitwize-music:generate) it is 0:15–6:00, and a shorter value is sent as 0:15.
+     Audio Influence lives in the Cover / Voice Setup block (it only appears when audio is attached).
+     Spoken tracks (spoken: true) may add a row — Backing Music: On | Off — for music under the voice. -->
 
 | Setting | Value |
 |---------|-------|
-| **Model** | v6 |
+| **Model** | v6.1 |
 | **Variety** | Off |
 | **Max Mode** | On |
 | **Vocal Gender** | — |

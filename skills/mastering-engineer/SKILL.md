@@ -233,6 +233,8 @@ master_album(album_slug, genre="country", cut_highmid=-2.0)
 
 This executes: analyze → pre-QC → master → verify → post-QC → update statuses. Stops on any failure and returns per-stage results. Use individual steps below only when manual intervention is needed between stages.
 
+**Statuses:** the last stage marks a track `Final` only when this run mastered it **and** its Generation Log has a take the user marked ✓. Tracks without a master or without a ✓ keeper keep their status and are listed in `stages.status_update.tracks_left` with the reason (the stage reports `warn`); tell the user which ones and why, and never mark a keeper for them. The album goes `Complete` only when every track is `Final`.
+
 **Note:** `master_album` applies one genre to all tracks. If Step 1.5 identified per-track genre overrides, use the manual step-by-step workflow instead — master the main batch first, then re-master override tracks individually with the different genre.
 
 ### Step 3: Choose Settings
@@ -289,6 +291,11 @@ If a track has excessive dynamic range and won't reach target LUFS:
 fix_dynamic_track(album_slug, track_filename="05-problem-track.wav")
 ```
 
+The fixed track goes into `mastered/` like every other master: the genre's
+loudness target and true-peak ceiling (the album's genre by default, or pass
+`genre=`), at `mastering.delivery_bit_depth` / `delivery_sample_rate`.
+`master_with_reference` writes the same delivery format and ceiling.
+
 ### Step 6.5: Real-listener QC artifacts (`mastering_samples/`)
 
 After verification, `master_album` writes operator-listening artifacts to a
@@ -297,6 +304,7 @@ to streaming platforms:
 
 ```
 {audio_root}/.../[album]/
+├── [album].m3u8                      # Listening playlist of mastered/ — DO NOT UPLOAD
 ├── mastered/                         # Final masters — UPLOAD THIS
 │   ├── 01-track.wav
 │   └── ...
@@ -326,6 +334,28 @@ Re-run cleanup (regenerable artifacts):
 ```
 reset_mastering(album_slug, subfolders=["mastering_samples"], dry_run=False)
 ```
+
+### Album playlist (`[album].m3u8`)
+
+Every tool that writes `mastered/` (`master_album`, `master_audio`,
+`master_with_reference`, `fix_dynamic_track`) rebuilds `[album].m3u8`, named
+for the album slug, beside it. It lists the mastered WAVs in track order with
+their titles and lengths, by paths relative to the album folder, so any
+player (Music, VLC, foobar2000) plays the mastered album straight through.
+It sits beside `mastered/`, never inside, so the upload stays WAV-only. Give
+its path when reporting a finished master. Resetting `mastered/` removes it.
+
+### Fade-outs
+
+Each track's **Fade Out** row decides the fade mastering adds to its end:
+seconds (`3s`, `8s`) fade that long, while `0`, `—` or `No …` mean no fade
+(hard endings, cold stops, seamless loops). A track with no row fades 3 s.
+Every path that masters a track from its source applies the same fade:
+`master_album` (including coherence correction and auto-recovery),
+`master_audio`, `album_coherence_correct` and `fix_dynamic_track`. The fade
+curve is cubic, so a 3 s fade sounds closer to 2 s; set a longer one on a
+track that should fade musically. Before mastering a loop or a hard ending,
+check that its row says no fade.
 
 Configurable thresholds live in `tools/mastering/genre-presets.yaml`
 under `defaults:` (`mono_fold_band_drop_fail_db`, etc.) — override per-user
@@ -445,6 +475,7 @@ After all tracks mastered and verified:
 
 **Album**: [Album Name]
 **Mastered Files Location**: [path to mastered/ directory]
+**Listening Playlist**: [path to [album].m3u8 beside mastered/]
 **Track Count**: [N]
 
 **Mastering Report**:

@@ -9,6 +9,7 @@ Usage:
 """
 
 import asyncio
+import contextlib
 import copy
 import importlib
 import importlib.metadata
@@ -94,11 +95,39 @@ from handlers import health as _health_mod
 from handlers import ideas as _ideas_mod
 from handlers import _shared as _shared_mod
 
+# Load the mastering delivery code (and with it scipy) before any test below
+# uses patch.dict("sys.modules", ...): on exit that drops every module first
+# imported inside it, and scipy's compiled parts can't be loaded twice in one
+# process. The audio handlers import it lazily since #681, so without this the
+# file passed or failed depending on which test imported scipy first.
+import tools.mastering.master_tracks  # noqa: E402, F401
+
 # For lazy-imported functions that need patching at their source module
 import tools.state.parsers as _parsers_mod
 from handlers import core as _core_mod
 from tests.platform_utils import requires_chmod_denial
 from tools.shared.venv import venv_python
+
+
+@contextlib.contextmanager
+def _patch_write_state(mock=None):
+    """Patch write_state where the handlers look it up (#679 item 11).
+
+    No handler calls ``server.write_state``: core, album_fields and generation
+    bind ``tools.state.indexer.write_state`` when imported, and status,
+    streaming, rename and the mastering stages import it from the indexer as
+    they run, so ``patch.object(server, "write_state")`` intercepted none of
+    them. This patches every name they use, with one mock.
+    """
+    import tools.state.indexer as indexer_mod
+    from handlers import album_fields, core, generation
+
+    mock = MagicMock() if mock is None else mock
+    with patch.object(indexer_mod, "write_state", mock), \
+         patch.object(core, "write_state", mock), \
+         patch.object(album_fields, "write_state", mock), \
+         patch.object(generation, "write_state", mock):
+        yield mock
 
 
 # ---------------------------------------------------------------------------
@@ -552,6 +581,32 @@ class TestSafeJson:
         assert result["lufs"] is None
         assert result["x"] == 2.5
 
+    def test_numpy_scalars_and_arrays_keep_their_json_types(self):
+        """numpy bools, ints, float32 and arrays serialise as JSON values (#683).
+
+        Only np.float64 subclasses float; the rest fell through to
+        default=str, so np.False_ became the truthy string "False".
+        """
+        import numpy as np
+
+        data = {
+            "t": np.bool_(True),
+            "f": np.abs(np.float64(0.9)) <= 0.5,
+            "i": np.int64(7),
+            "f32": np.float32(0.25),
+            "f32_inf": np.float32("-inf"),
+            "arr": np.array([1.0, np.nan, 2.5]),
+            "nested": [{"ok": np.bool_(False)}],
+        }
+        result = _strict_json_loads(server._safe_json(data))
+        assert result["t"] is True
+        assert result["f"] is False
+        assert result["i"] == 7 and type(result["i"]) is int
+        assert result["f32"] == 0.25 and type(result["f32"]) is float
+        assert result["f32_inf"] is None
+        assert result["arr"] == [1.0, None, 2.5]
+        assert result["nested"][0]["ok"] is False
+
     def test_finite_floats_unchanged(self):
         """Regression: finite floats still round-trip unchanged."""
         data = {"a": 1.5, "b": -14.0, "c": 0.0}
@@ -647,6 +702,108 @@ class TestStateCacheGetState:
              patch.object(server, "read_state", return_value=None):
             result = cache.get_state()
             assert result == {}
+
+
+class TestStateCacheConfigRefresh:
+    """A config.yaml edited after the state was built refreshes the state on load.
+
+    The suite turns this off by default (tests/conftest.py); these tests turn it
+    back on with every collaborator mocked.
+    """
+
+    def _load(self, *, recorded=1234567890.0, config_mtime=200.0, config_exists=True,
+              read_config={"artist": {"name": "test-artist"}}, updated="default",
+              enabled=True, incremental_error=None):
+        cache = server.StateCache()
+        on_disk = _fresh_state()
+        if recorded is None:
+            on_disk["config"].pop("config_mtime")
+        else:
+            on_disk["config"]["config_mtime"] = recorded
+        refreshed = _fresh_state()
+        refreshed["config"]["config_mtime"] = config_mtime
+        refreshed["config"]["generation"] = {"listen_mode": "iterm2_browser"}
+
+        mock_state = MagicMock()
+        mock_state.exists.return_value = True
+        mock_state.stat.return_value = MagicMock(st_mtime=100.0)
+        mock_config = MagicMock()
+        mock_config.exists.return_value = config_exists
+        mock_config.stat.return_value = MagicMock(st_mtime=config_mtime)
+
+        incremental = MagicMock(return_value=refreshed if updated == "default" else updated)
+        if incremental_error:
+            incremental.side_effect = incremental_error
+        rebuilt = _fresh_state()
+        rebuilt["config"]["config_mtime"] = config_mtime
+        rebuilt.pop("session", None)
+        import tools.state.indexer as indexer_mod
+        with patch.object(indexer_mod, "AUTO_REFRESH_ON_CONFIG_CHANGE", enabled), \
+             patch.object(server, "STATE_FILE", mock_state), \
+             patch.object(server, "CONFIG_FILE", mock_config), \
+             patch.object(server, "read_state", return_value=on_disk), \
+             patch.object(server, "read_config", return_value=read_config) as mock_read_config, \
+             patch.object(server, "incremental_update", incremental), \
+             patch.object(server, "build_state", return_value=rebuilt) as mock_build, \
+             patch.object(server, "write_state") as mock_write:
+            result = cache.get_state()
+        return types.SimpleNamespace(
+            result=result, on_disk=on_disk, refreshed=refreshed, rebuilt=rebuilt,
+            incremental=incremental, read_config=mock_read_config, build=mock_build, write=mock_write,
+        )
+
+    def test_changed_config_refreshes_the_state(self):
+        run = self._load()
+        run.incremental.assert_called_once_with(run.on_disk, {"artist": {"name": "test-artist"}})
+        run.write.assert_called_once_with(run.refreshed)
+        assert run.result is run.refreshed
+        assert run.result["config"]["generation"] == {"listen_mode": "iterm2_browser"}
+
+    def test_unchanged_config_is_left_alone(self):
+        run = self._load(recorded=200.0, config_mtime=200.0)
+        run.incremental.assert_not_called()
+        run.read_config.assert_not_called()
+        run.write.assert_not_called()
+        assert run.result is run.on_disk
+
+    def test_switched_off(self):
+        run = self._load(enabled=False)
+        run.incremental.assert_not_called()
+        assert run.result is run.on_disk
+
+    def test_state_without_a_recorded_mtime_is_left_alone(self):
+        run = self._load(recorded=None)
+        run.incremental.assert_not_called()
+        assert run.result is run.on_disk
+
+    def test_missing_config_file_is_left_alone(self):
+        run = self._load(config_exists=False)
+        run.incremental.assert_not_called()
+        assert run.result is run.on_disk
+
+    def test_unreadable_config_keeps_the_cached_state(self):
+        run = self._load(read_config=None)
+        run.incremental.assert_not_called()
+        run.write.assert_not_called()
+        assert run.result is run.on_disk
+
+    def test_a_state_the_incremental_update_cannot_handle_is_rebuilt(self):
+        run = self._load(updated=None)
+        run.build.assert_called_once()
+        run.write.assert_called_once_with(run.rebuilt)
+        assert run.result is run.rebuilt
+        # A rebuild must not drop the session or acknowledge migrations.
+        assert run.result["session"] == run.on_disk["session"]
+
+    def test_a_failed_refresh_keeps_the_cached_state(self):
+        run = self._load(incremental_error=RuntimeError("boom"))
+        run.write.assert_not_called()
+        assert run.result is run.on_disk
+
+    def test_the_suite_default_is_off(self):
+        """tests/conftest.py keeps every other test from reading the real config."""
+        import tools.state.indexer as indexer_mod
+        assert indexer_mod.AUTO_REFRESH_ON_CONFIG_CHANGE is False
 
 
 class TestStateCacheIsStale:
@@ -2368,13 +2525,40 @@ class TestExtractMarkdownSectionHelper:
             "Other content"
         )
         result = server._extract_markdown_section(text, "Lyrics Box")
-        # Currently, the regex treats "## This is NOT a heading" inside
-        # the code block as a section boundary, truncating content early.
-        # This test documents the current behavior.
-        # If this is "Content", the heading inside the code block was
-        # incorrectly treated as a boundary.
-        assert result is not None
-        assert "*Copy this:*" in result
+        # The whole fenced block belongs to the section; it ends at
+        # "## Next Section". Asserting only "*Copy this:*" passed either way,
+        # since that line comes before the fence (#682).
+        assert result == (
+            "*Copy this:*\n\n"
+            "```\n"
+            "## This is NOT a heading\n"
+            "It's inside a code block\n"
+            "```"
+        )
+
+    def test_tilde_fence_hides_headings(self):
+        """~~~ fences hide headings too (#683)."""
+        text = "## A\n~~~\n# not a heading\n~~~\nafter\n## B\nb"
+        assert server._extract_markdown_section(text, "A") == (
+            "~~~\n# not a heading\n~~~\nafter"
+        )
+
+    def test_heading_inside_fence_is_not_a_target(self):
+        """A '## X' inside a fence can't be returned as section X (#683)."""
+        text = "## A\n```\n## B\nfenced\n```\n## B\nreal"
+        assert server._extract_markdown_section(text, "B") == "real"
+
+    def test_fence_closes_only_on_bare_matching_fence(self):
+        """'```python' inside an open ``` block doesn't close it, nor does ~~~ (#683)."""
+        text = "## A\n```\n~~~\n```python\n## inside\n```\n## B\nb"
+        assert server._extract_markdown_section(text, "A") == (
+            "```\n~~~\n```python\n## inside\n```"
+        )
+
+    def test_unclosed_fence_does_not_hide_later_headings(self):
+        """A stray unclosed fence is ignored, so later sections stay reachable (#683)."""
+        text = "## A\n```\nstray\n## B\nb"
+        assert server._extract_markdown_section(text, "B") == "b"
 
     def test_heading_levels_respected(self):
         """Higher-level heading terminates, same-level terminates, lower does not."""
@@ -2489,7 +2673,7 @@ class TestUpdateTrackField:
     def test_update_status(self, tmp_path):
         mock_cache, track_file = self._make_cache_with_file(tmp_path)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "status", "Generated", force=True
             )))
@@ -2503,7 +2687,7 @@ class TestUpdateTrackField:
     def test_update_explicit(self, tmp_path):
         mock_cache, track_file = self._make_cache_with_file(tmp_path)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "explicit", "Yes"
             )))
@@ -2514,7 +2698,7 @@ class TestUpdateTrackField:
     def test_update_sources_verified(self, tmp_path):
         mock_cache, track_file = self._make_cache_with_file(tmp_path)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "sources_verified",
                 "✅ Verified (2026-02-06)", force=True,
@@ -2547,7 +2731,7 @@ class TestUpdateTrackField:
         return mock_cache, track_file
 
     @pytest.mark.parametrize("field,table_key,value", [
-        ("model", "Model", "v6-wild"),
+        ("model", "Model", "v6.1-wild"),
         ("variety", "Variety", "Off"),
         ("max-mode", "Max Mode", "On"),
         ("max_mode", "Max Mode", "On"),
@@ -2555,7 +2739,7 @@ class TestUpdateTrackField:
     def test_update_generation_settings(self, tmp_path, field, table_key, value):
         mock_cache, track_file = self._make_cache_with_settings_file(tmp_path)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", field, value
             )))
@@ -2569,7 +2753,7 @@ class TestUpdateTrackField:
     def test_update_generation_setting_without_section_errors(self, tmp_path):
         mock_cache, track_file = self._make_cache_with_file(tmp_path)  # _SAMPLE_TRACK_MD has no section
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "variety", "Off"
             )))
@@ -2592,7 +2776,7 @@ class TestUpdateTrackField:
         }
         mock_cache = MockStateCache(state)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "05", "status", "Generated", force=True
             )))
@@ -2603,7 +2787,7 @@ class TestUpdateTrackField:
         """Updating one field doesn't affect others."""
         mock_cache, track_file = self._make_cache_with_file(tmp_path)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             _run(server.update_track_field("test-album", "01-test-track", "status", "Generated", force=True))
         content = track_file.read_text()
         assert "| **Explicit** | No |" in content
@@ -2638,7 +2822,7 @@ class TestUpdateTrackField:
         """Result includes re-parsed track metadata."""
         mock_cache, track_file = self._make_cache_with_file(tmp_path)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "status", "Generated", force=True
             )))
@@ -2663,7 +2847,7 @@ class TestUpdateTrackField:
         # Make write_state raise an exception
         mock_write = MagicMock(side_effect=OSError("disk full"))
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", mock_write):
+             _patch_write_state(mock_write):
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "status", "Generated", force=True
             )))
@@ -2689,7 +2873,7 @@ class TestUpdateTrackField:
         """Values containing markdown pipe characters are handled."""
         mock_cache, track_file = self._make_cache_with_file(tmp_path)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "sources_verified",
                 "Verified | Multiple Sources", force=True,
@@ -2702,7 +2886,7 @@ class TestUpdateTrackField:
         """Unicode characters in field values are preserved."""
         mock_cache, track_file = self._make_cache_with_file(tmp_path)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "sources_verified",
                 "✅ Verified (2026-02-09)", force=True,
@@ -2737,12 +2921,18 @@ class TestUpdateTrackField:
         """Multiple updates to same track don't corrupt file."""
         mock_cache, track_file = self._make_cache_with_file(tmp_path)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             # In Progress → Generated (valid transition, force to bypass gates)
             _run(server.update_track_field("test-album", "01-test-track", "status", "Generated", force=True))
             _run(server.update_track_field("test-album", "01-test-track", "explicit", "Yes"))
             # Set Suno link so Final transition passes the suno-link gate
             _run(server.update_track_field("test-album", "01-test-track", "suno-link", "https://suno.com/test"))
+            # The user marks the keeper ✓ (#679 item 3: Final needs one)
+            track_file.write_text(track_file.read_text() + (
+                "\n## Generation Log\n\n| # | Date | Model | Result | Notes | Rating |\n"
+                "|---|------|-------|--------|-------|--------|\n"
+                "| 1 | 2026-01-02 | v6 | [Listen](https://suno.com/test) | keeper | ✓ |\n"
+            ))
             # Generated → Final (valid transition)
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "status", "Final"
@@ -2840,11 +3030,30 @@ class TestGetAlbumProgress:
         assert counts.get("In Progress") == 1
 
     def test_completion_percentage(self):
-        """Completed = Final + Generated out of total."""
+        """Completed = Final out of total."""
         mock_cache = MockStateCache()
         with patch.object(_shared_mod, "cache", mock_cache):
             result = json.loads(_run(server.get_album_progress("test-album")))
         # 1 Final out of 2 tracks = 50%
+        assert result["completion_percentage"] == 50.0
+
+    def test_generated_track_is_not_completed(self):
+        """A Generated track awaits its keeper, so it isn't complete (#683)."""
+        state = _fresh_state()
+        state["albums"]["gen-album"] = {
+            "path": "/tmp/gen",
+            "genre": "pop",
+            "title": "Gen Album",
+            "status": "In Progress",
+            "tracks": {
+                "01-a": {"status": "Final", "sources_verified": "N/A"},
+                "02-b": {"status": "Generated", "sources_verified": "N/A"},
+            },
+        }
+        mock_cache = MockStateCache(state)
+        with patch.object(_shared_mod, "cache", mock_cache):
+            result = json.loads(_run(server.get_album_progress("gen-album")))
+        assert result["tracks_completed"] == 1
         assert result["completion_percentage"] == 50.0
 
     def test_complete_album(self):
@@ -2879,7 +3088,7 @@ class TestGetAlbumProgress:
         with patch.object(_shared_mod, "cache", mock_cache):
             result = json.loads(_run(server.get_album_progress("test-album")))
         # test-album has 1 Final + 1 In Progress with Pending sources
-        assert result["phase"] == "Source Verification"
+        assert result["phase"] == "Verification"  # #679 item 10: skills/resume/SKILL.md Step 4
 
     def test_phase_planning(self):
         state = _fresh_state()
@@ -2911,8 +3120,9 @@ class TestGetAlbumProgress:
             result = json.loads(_run(server.get_album_progress("done-album")))
         assert result["phase"] == "Released"
 
-    def test_phase_ready_to_generate(self):
-        """All tracks have lyrics (not Not Started/In Progress) but none generated."""
+    def test_phase_ready_to_write(self):
+        """All tracks Sources Verified, none written yet -> Ready to Write
+        (#679 item 10: renamed from test_phase_ready_to_generate)."""
         state = _fresh_state()
         state["albums"]["ready-album"] = {
             "path": "/tmp/test/ready",
@@ -2929,8 +3139,9 @@ class TestGetAlbumProgress:
             result = json.loads(_run(server.get_album_progress("ready-album")))
         assert result["phase"] == "Ready to Write"
 
-    def test_phase_mastering(self):
-        """All tracks generated, none final yet."""
+    def test_phase_review_and_approve(self):
+        """All tracks generated, none final yet -> Review & Approve (#679 item 10;
+        renamed from test_phase_mastering, which asserted the code's old 'Mastering')."""
         state = _fresh_state()
         state["albums"]["gen-album"] = {
             "path": "/tmp/test/gen",
@@ -2945,7 +3156,7 @@ class TestGetAlbumProgress:
         mock_cache = MockStateCache(state)
         with patch.object(_shared_mod, "cache", mock_cache):
             result = json.loads(_run(server.get_album_progress("gen-album")))
-        assert result["phase"] == "Mastering"
+        assert result["phase"] == "Review & Approve"
 
     def test_empty_tracks_zero_percent(self):
         state = _fresh_state()
@@ -4145,6 +4356,22 @@ class TestValidateAlbumStructure:
         failed_msgs = [c["message"] for c in result["checks"] if c["status"] == "FAIL"]
         assert any("tracks/ directory" in m for m in failed_msgs)
 
+    def test_missing_tracks_dir_on_an_album_with_no_tracks_yet_is_a_warning(self, tmp_path):
+        """Git keeps no empty folder, so an album without tracks loses tracks/.
+
+        That is the same state as an empty tracks/ (no tracks written yet), and
+        create_track makes the folder when the first track is written. It used
+        to FAIL, on 11 albums of one catalogue.
+        """
+        mock_cache, album_dir, _ = self._make_album_on_disk(tmp_path)
+        shutil.rmtree(str(album_dir / "tracks"))
+        mock_cache.get_state()["albums"]["test-album"]["tracks"] = {}
+        with patch.object(_shared_mod, "cache", mock_cache):
+            result = json.loads(_run(server.validate_album_structure("test-album", checks="structure")))
+        assert not [c for c in result["checks"] if c["status"] == "FAIL"]
+        warned = [c["message"] for c in result["checks"] if c["status"] == "WARN"]
+        assert any("No track files" in m for m in warned)
+
     def test_audio_wrong_location(self, tmp_path):
         mock_cache, album_dir, audio_dir = self._make_album_on_disk(tmp_path)
         # Move audio to old flat structure (wrong location)
@@ -4605,7 +4832,16 @@ Testing in this song
 | Word/Phrase | Pronunciation | Reason |
 |-------------|---------------|--------|
 | — | — | — |
+
+## Generation Log
+
+| # | Date | Model | Result | Notes | Rating |
+|---|------|-------|--------|-------|--------|
+| 1 | 2026-01-02 | v6 | [Listen](https://suno.com/song/8a7d6c5b-4e3f-4a2b-9c1d-0e9f8a7b6c5d) | first take | — |
+| 2 | 2026-01-02 | v6 | [Listen](https://suno.com/song/3f0e9a52-1c2b-4c1d-9a1e-2b5f7a1c9d00) | the keeper | ✓ |
 """
+# #679 item 3: Final needs a ✓ keeper, so the all-gates fixture carries one
+# (take 2) in the template's six-column Generation Log.
 
 # Track file that fails multiple gates
 _TRACK_GATES_FAIL = """\
@@ -5122,7 +5358,7 @@ class TestPreGenGateEnforcementInUpdateTrackField:
         )
         with patch.object(_shared_mod, "cache", mock_cache), \
              patch.object(_text_analysis_mod, "_artist_blocklist_cache", None), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "status", "Generated"
             )))
@@ -5137,7 +5373,7 @@ class TestPreGenGateEnforcementInUpdateTrackField:
         mock_cache, _ = self._make_cache_with_track(tmp_path, content)
         with patch.object(_shared_mod, "cache", mock_cache), \
              patch.object(_text_analysis_mod, "_artist_blocklist_cache", None), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "status", "Generated", force=True
             )))
@@ -5150,7 +5386,7 @@ class TestPreGenGateEnforcementInUpdateTrackField:
         )
         with patch.object(_shared_mod, "cache", mock_cache), \
              patch.object(_text_analysis_mod, "_artist_blocklist_cache", None), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.run_pre_generation_gates("test-album", "01-test-track")))
         length_gate = next(g for g in result["tracks"][0]["gates"] if g["gate"] == "Lyric Length")
         assert length_gate["status"] == "PASS"
@@ -5213,7 +5449,7 @@ class TestPreGenGateEnforcementInUpdateTrackField:
         state["config"]["generation"] = {"max_lyric_words": 1000}
         with patch.object(_shared_mod, "cache", mock_cache), \
              patch.object(_text_analysis_mod, "_artist_blocklist_cache", None), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "status", "Generated"
             )))
@@ -5247,7 +5483,7 @@ class TestPreGenGateEnforcementInUpdateTrackField:
             tmp_path, content, status="Not Started"
         )
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "status", "In Progress"
             )))
@@ -5294,7 +5530,7 @@ class TestSunoLinkFinalGate:
         """Generated → Final succeeds when has_suno_link is True."""
         mock_cache, _ = self._make_cache_with_track(tmp_path, has_suno_link=True)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "status", "Final"
             )))
@@ -5304,7 +5540,7 @@ class TestSunoLinkFinalGate:
         """force=True bypasses the Suno link requirement."""
         mock_cache, _ = self._make_cache_with_track(tmp_path, has_suno_link=False)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "status", "Final", force=True
             )))
@@ -5316,9 +5552,61 @@ class TestSunoLinkFinalGate:
         state = mock_cache.get_state()
         state["config"]["generation"] = {"require_suno_link_for_final": False}
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "status", "Final"
+            )))
+        assert result["success"] is True
+
+    def test_config_disabled_still_requires_keeper(self, tmp_path):
+        """#679 item 3: the config switch waives the link, never the ✓ keeper."""
+        mock_cache, track_file = self._make_cache_with_track(tmp_path, has_suno_link=False)
+        track_file.write_text(track_file.read_text().replace("| the keeper | ✓ |", "| the keeper | — |"))
+        state = mock_cache.get_state()
+        state["config"]["generation"] = {"require_suno_link_for_final": False}
+        with patch.object(_shared_mod, "cache", mock_cache), \
+             _patch_write_state():
+            result = json.loads(_run(server.update_track_field(
+                "test-album", "01-test-track", "status", "Final"
+            )))
+        assert "error" in result
+        assert "keeper" in result["error"]
+        assert "| **Status** | Generated |" in track_file.read_text()
+
+    @pytest.mark.parametrize("log", [
+        "",  # no Generation Log at all
+        "\n## Generation Log\n\n| # | Date | Model | Result | Notes | Rating |\n"
+        "|---|------|-------|--------|-------|--------|\n"
+        "| 1 | 2026-01-02 | v6 | [Listen](https://suno.com/song/x) | meh | — |\n",
+        # A ✓ on a version row keeps the version, not the track's keeper.
+        "\n## Generation Log\n\n| # | Date | Model | Result | Notes | Rating |\n"
+        "|---|------|-------|--------|-------|--------|\n"
+        "| 1 | 2026-01-02 | v6 | [Listen](https://suno.com/song/x) | take | — |\n"
+        "| 2 | 2026-01-02 | v6 | [Listen](https://suno.com/song/y) | instrumental version of take 1 | ✓ |\n",
+    ], ids=["no-log", "no-check-mark", "version-row-only"])
+    def test_final_blocked_without_keeper(self, tmp_path, log):
+        """#679 item 3: a Suno link alone does not make a track Final."""
+        mock_cache, track_file = self._make_cache_with_track(tmp_path, has_suno_link=True)
+        text = track_file.read_text()
+        track_file.write_text(text[:text.index("\n## Generation Log")] + "\n" + log)
+        with patch.object(_shared_mod, "cache", mock_cache), \
+             _patch_write_state() as mock_write:
+            result = json.loads(_run(server.update_track_field(
+                "test-album", "01-test-track", "status", "Final"
+            )))
+        assert "error" in result
+        assert "no keeper marked ✓" in result["error"]
+        assert "force=True" in result["error"]
+        assert "| **Status** | Generated |" in track_file.read_text()
+        mock_write.assert_not_called()
+
+    def test_force_overrides_missing_keeper(self, tmp_path):
+        mock_cache, track_file = self._make_cache_with_track(tmp_path, has_suno_link=False)
+        track_file.write_text(track_file.read_text().replace("| the keeper | ✓ |", "| the keeper | — |"))
+        with patch.object(_shared_mod, "cache", mock_cache), \
+             _patch_write_state():
+            result = json.loads(_run(server.update_track_field(
+                "test-album", "01-test-track", "status", "Final", force=True
             )))
         assert result["success"] is True
 
@@ -5735,8 +6023,8 @@ class TestGetLyricsStats:
 
     def test_over_target_status(self, tmp_path):
         """Track over genre max gets OVER status."""
-        # Electronic target is 100-200. Create lyrics with >200 words.
-        long_lyrics = "\n".join(f"Word number {i} here today" for i in range(60))
+        # Electronic target is 220-300. Create lyrics with >300 words.
+        long_lyrics = "\n".join(f"Word number {i} here today" for i in range(80))
         track_file = tmp_path / "05-long.md"
         track_file.write_text(
             f"# Track\n\n## Suno Inputs\n\n### Lyrics Box\n```\n[Verse 1]\n{long_lyrics}\n```\n"
@@ -5751,7 +6039,7 @@ class TestGetLyricsStats:
             result = json.loads(_run(server.get_lyrics_stats("test-album", "05")))
         track = result["tracks"][0]
         assert track["status"] in ("OVER", "DANGER")
-        assert track["word_count"] > 200
+        assert track["word_count"] > 300
 
     def test_danger_zone(self, tmp_path):
         """Track over 800 words gets DANGER status."""
@@ -6323,15 +6611,30 @@ class TestGetPendingVerificationsEdgeCases:
             result = json.loads(_run(server.get_pending_verifications()))
         assert "test-album" not in result.get("albums_with_pending", {})
 
-    def test_pending_substring_not_matched(self):
-        """'Pending Review' is not the same as 'Pending'."""
+    def test_pending_review_is_still_pending(self):
+        """'Pending Review' is not verified, so it is pending (#679 item 1:
+        only Verified or N/A clear a track; this test used to assert the
+        opposite)."""
         state = _fresh_state()
         state["albums"]["test-album"]["tracks"]["02-second-track"]["sources_verified"] = "Pending Review"
         mock_cache = MockStateCache(state)
         with patch.object(_shared_mod, "cache", mock_cache):
             result = json.loads(_run(server.get_pending_verifications()))
-        # "pending review".lower() != "pending" — should NOT match
-        assert result["total_pending_tracks"] == 0
+        assert result["total_pending_tracks"] == 1
+
+    @pytest.mark.parametrize("value", [
+        "Not verified", "Unverified", "⏳ Pending", "[Pending]", "TBD", "Verified, 2 still pending",
+    ])
+    def test_anything_but_verified_or_na_is_pending(self, value):
+        """#679 item 1: the same rule as the generation gate."""
+        state = _fresh_state()
+        state["albums"]["test-album"]["tracks"]["02-second-track"]["sources_verified"] = value
+        mock_cache = MockStateCache(state)
+        with patch.object(_shared_mod, "cache", mock_cache):
+            result = json.loads(_run(server.get_pending_verifications()))
+        tracks = result["albums_with_pending"]["test-album"]["tracks"]
+        assert [t["slug"] for t in tracks] == ["02-second-track"]
+        assert tracks[0]["sources_verified"] == value
 
     def test_empty_albums(self):
         """State with no albums returns 0 pending."""
@@ -6399,15 +6702,16 @@ class TestUpdateAlbumStatus:
 
         state = _fresh_state()
         state["albums"]["test-album"]["path"] = str(tmp_path)
-        # Set tracks to Generated+ so "Complete" passes consistency check
-        state["albums"]["test-album"]["tracks"]["02-second-track"]["status"] = "Generated"
+        # Every track Final so "Complete" passes the consistency check
+        # (#679 item 4: Complete means all tracks Final, not Generated+)
+        state["albums"]["test-album"]["tracks"]["02-second-track"]["status"] = "Final"
         return MockStateCache(state), readme_path
 
     def test_updates_status_in_readme(self, tmp_path):
         """Status is written to the README.md file."""
         mock_cache, readme_path = self._make_cache_with_readme(tmp_path)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status("test-album", "Complete")))
         assert result["success"] is True
         assert result["new_status"] == "Complete"
@@ -6419,7 +6723,7 @@ class TestUpdateAlbumStatus:
         """Other table fields are not modified."""
         mock_cache, readme_path = self._make_cache_with_readme(tmp_path)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             _run(server.update_album_status("test-album", "Complete"))
         text = readme_path.read_text()
         assert "| **Genre** | Electronic |" in text
@@ -6444,7 +6748,7 @@ class TestUpdateAlbumStatus:
         """Returns error when album has no path."""
         state = _fresh_state()
         state["albums"]["test-album"]["path"] = ""
-        state["albums"]["test-album"]["tracks"]["02-second-track"]["status"] = "Generated"
+        state["albums"]["test-album"]["tracks"]["02-second-track"]["status"] = "Final"  # #679 item 4: Complete = all Final
         mock_cache = MockStateCache(state)
         with patch.object(_shared_mod, "cache", mock_cache):
             result = json.loads(_run(server.update_album_status("test-album", "Complete")))
@@ -6455,7 +6759,7 @@ class TestUpdateAlbumStatus:
         """Returns error when README.md doesn't exist."""
         state = _fresh_state()
         state["albums"]["test-album"]["path"] = str(tmp_path)
-        state["albums"]["test-album"]["tracks"]["02-second-track"]["status"] = "Generated"
+        state["albums"]["test-album"]["tracks"]["02-second-track"]["status"] = "Final"  # #679 item 4: Complete = all Final
         mock_cache = MockStateCache(state)
         with patch.object(_shared_mod, "cache", mock_cache):
             result = json.loads(_run(server.update_album_status("test-album", "Complete")))
@@ -6466,7 +6770,7 @@ class TestUpdateAlbumStatus:
         """Status validation is case-insensitive."""
         mock_cache, readme_path = self._make_cache_with_readme(tmp_path)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status("test-album", "complete")))
         assert result["success"] is True
 
@@ -6475,7 +6779,7 @@ class TestUpdateAlbumStatus:
         for status in ["Concept", "Research Complete", "Sources Verified", "In Progress", "Complete", "Released"]:
             mock_cache, readme_path = self._make_cache_with_readme(tmp_path)
             with patch.object(_shared_mod, "cache", mock_cache), \
-                 patch.object(server, "write_state"):
+                 _patch_write_state():
                 result = json.loads(_run(server.update_album_status("test-album", status, force=True)))
             assert result["success"] is True, f"Failed for status: {status}"
 
@@ -6483,7 +6787,7 @@ class TestUpdateAlbumStatus:
         """Response includes both old and new status."""
         mock_cache, readme_path = self._make_cache_with_readme(tmp_path)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status("test-album", "Complete")))
         assert result["old_status"] == "In Progress"
         assert result["new_status"] == "Complete"
@@ -6498,7 +6802,7 @@ class TestUpdateAlbumStatus:
 
         state = _fresh_state()
         state["albums"]["test-album"]["path"] = str(tmp_path)
-        state["albums"]["test-album"]["tracks"]["02-second-track"]["status"] = "Generated"
+        state["albums"]["test-album"]["tracks"]["02-second-track"]["status"] = "Final"  # #679 item 4: Complete = all Final
         mock_cache = MockStateCache(state)
         try:
             with patch.object(_shared_mod, "cache", mock_cache):
@@ -6515,7 +6819,7 @@ class TestUpdateAlbumStatus:
 
         state = _fresh_state()
         state["albums"]["test-album"]["path"] = str(tmp_path)
-        state["albums"]["test-album"]["tracks"]["02-second-track"]["status"] = "Generated"
+        state["albums"]["test-album"]["tracks"]["02-second-track"]["status"] = "Final"  # #679 item 4: Complete = all Final
         mock_cache = MockStateCache(state)
         with patch.object(_shared_mod, "cache", mock_cache):
             result = json.loads(_run(server.update_album_status("test-album", "Complete")))
@@ -6529,7 +6833,7 @@ class TestUpdateAlbumStatus:
 
         state = _fresh_state()
         state["albums"]["test-album"]["path"] = str(tmp_path)
-        state["albums"]["test-album"]["tracks"]["02-second-track"]["status"] = "Generated"
+        state["albums"]["test-album"]["tracks"]["02-second-track"]["status"] = "Final"  # #679 item 4: Complete = all Final
         mock_cache = MockStateCache(state)
 
         with patch.object(_shared_mod, "cache", mock_cache), \
@@ -6543,7 +6847,7 @@ class TestUpdateAlbumStatus:
         mock_cache, readme_path = self._make_cache_with_readme(tmp_path)
         with patch.object(_shared_mod, "cache", mock_cache), \
              patch.object(_parsers_mod, "parse_album_readme", side_effect=Exception("parse fail")), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status("test-album", "Complete")))
         assert result["success"] is True
         # File was still written
@@ -6553,7 +6857,7 @@ class TestUpdateAlbumStatus:
         """Status with leading/trailing whitespace is accepted."""
         mock_cache, readme_path = self._make_cache_with_readme(tmp_path)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status("test-album", "  complete  ")))
         assert result["success"] is True
 
@@ -6615,17 +6919,18 @@ class TestCreateTrack:
         assert result["found"] is False
 
     def test_no_tracks_dir(self, tmp_path):
-        """Returns error when tracks/ directory is missing."""
+        """A missing tracks/ folder is made: git does not keep an empty one."""
         album_dir = tmp_path / "album"
         album_dir.mkdir()
         # No tracks/ subdirectory
         state = _fresh_state()
         state["albums"]["test-album"]["path"] = str(album_dir)
         mock_cache = MockStateCache(state)
-        with patch.object(_shared_mod, "cache", mock_cache):
+        with patch.object(_shared_mod, "cache", mock_cache), \
+             patch.object(_shared_mod, "PLUGIN_ROOT", PROJECT_ROOT):
             result = json.loads(_run(server.create_track("test-album", "01", "Track")))
-        assert "error" in result
-        assert "tracks/" in result["error"]
+        assert result.get("created") is True, result
+        assert (album_dir / "tracks" / "01-track.md").is_file()
 
     def test_zero_pads_number(self, tmp_path):
         """Track number is zero-padded to two digits."""
@@ -7389,6 +7694,22 @@ class TestGetPendingMigrationsTool:
         assert result["reason"] == "untracked"
         assert [m["version"] for m in result["pending"]] == ["0.44.0", "0.91.0"]
 
+    def test_malformed_note_is_listed_with_file_and_reason(self, tmp_path):
+        """#676: an unparseable upgrade note reaches session start, not just the log."""
+        state = _fresh_state()
+        state["last_migrated_version"] = "0.89.0"
+        mock_cache = MockStateCache(state)
+        _write_plugin_json(tmp_path, "0.91.0")
+        _write_migration(tmp_path, "0.91.0")
+        (tmp_path / "migrations" / "0.90.0.md").write_text("---\nversion: [oops\n---\nbody\n")
+        with patch.object(_shared_mod, "cache", mock_cache), \
+             patch.object(_shared_mod, "PLUGIN_ROOT", tmp_path):
+            result = json.loads(_run(server.get_pending_migrations()))
+        assert [m["version"] for m in result["pending"]] == ["0.91.0"]
+        assert len(result["malformed"]) == 1
+        assert result["malformed"][0]["file"] == "0.90.0.md"
+        assert "not valid YAML" in result["malformed"][0]["reason"]
+
 
 class TestAcknowledgeMigrationsLoop:
     """The full upgrade loop: behind → surfaced → acknowledged → clear (#320)."""
@@ -7863,6 +8184,76 @@ class TestCheckSkillRegistration:
         assert "fix_message" in result
         assert "claude plugin update" in result["fix_message"]
 
+    # --- a marketplace that points at a local folder ---------------------------
+    #
+    # Claude Code loads a plugin from a `directory` marketplace straight from
+    # that folder: its skills and MCP server come from the working tree, and the
+    # copy in the plugin cache is a leftover from whenever it was first
+    # installed. Comparing the folder with that copy reported a maintainer's
+    # newest skills as "missing" at every session start, and told them to run
+    # `claude plugin update`.
+
+    def _write_marketplaces(self, home, source):
+        plugins = home / ".claude" / "plugins"
+        plugins.mkdir(parents=True, exist_ok=True)
+        (plugins / "known_marketplaces.json").write_text(json.dumps({
+            "bitwize-music": {"source": source, "installLocation": source.get("path", "")},
+        }))
+
+    def test_a_directory_marketplace_at_the_plugin_root_is_ok(self, tmp_path):
+        plugin_root = self._setup_skills(tmp_path, ["generate", "listen", "resume"], ["resume", "old-skill"])
+        self._write_marketplaces(tmp_path / "fakehome", {"source": "directory", "path": str(plugin_root)})
+
+        with patch.object(_shared_mod, "PLUGIN_ROOT", plugin_root), \
+             patch.object(Path, "home", return_value=tmp_path / "fakehome"):
+            result = _health_mod._check_skill_registration()
+        assert result["status"] == "ok"
+        assert result["source"] == "directory"
+        assert result["missing"] == []
+        assert result["ghost"] == []
+        assert "fix_message" not in result
+        assert str(plugin_root) in result["message"]
+
+    def test_a_trailing_slash_or_tilde_in_the_path_still_matches(self, tmp_path):
+        plugin_root = self._setup_skills(tmp_path, ["generate"], ["resume"])
+        self._write_marketplaces(tmp_path / "fakehome", {"source": "directory", "path": str(plugin_root) + "/"})
+
+        with patch.object(_shared_mod, "PLUGIN_ROOT", plugin_root), \
+             patch.object(Path, "home", return_value=tmp_path / "fakehome"):
+            result = _health_mod._check_skill_registration()
+        assert result["status"] == "ok"
+
+    def test_a_directory_marketplace_somewhere_else_is_still_compared(self, tmp_path):
+        plugin_root = self._setup_skills(tmp_path, ["generate", "resume"], ["resume"])
+        self._write_marketplaces(tmp_path / "fakehome", {"source": "directory", "path": str(tmp_path / "elsewhere")})
+
+        with patch.object(_shared_mod, "PLUGIN_ROOT", plugin_root), \
+             patch.object(Path, "home", return_value=tmp_path / "fakehome"):
+            result = _health_mod._check_skill_registration()
+        assert result["status"] == "stale"
+        assert result["missing"] == ["generate"]
+
+    def test_a_github_marketplace_is_still_compared(self, tmp_path):
+        plugin_root = self._setup_skills(tmp_path, ["generate", "resume"], ["resume"])
+        self._write_marketplaces(tmp_path / "fakehome", {"source": "github", "repo": "bitwize-music-studio/claude-ai-music-skills"})
+
+        with patch.object(_shared_mod, "PLUGIN_ROOT", plugin_root), \
+             patch.object(Path, "home", return_value=tmp_path / "fakehome"):
+            result = _health_mod._check_skill_registration()
+        assert result["status"] == "stale"
+
+    @pytest.mark.parametrize("content", ["not json", "[]", '{"bitwize-music": "directory"}', '{"bitwize-music": {"source": null}}'])
+    def test_an_unreadable_marketplace_file_falls_back_to_the_comparison(self, tmp_path, content):
+        plugin_root = self._setup_skills(tmp_path, ["generate", "resume"], ["resume"])
+        plugins = tmp_path / "fakehome" / ".claude" / "plugins"
+        plugins.mkdir(parents=True, exist_ok=True)
+        (plugins / "known_marketplaces.json").write_text(content)
+
+        with patch.object(_shared_mod, "PLUGIN_ROOT", plugin_root), \
+             patch.object(Path, "home", return_value=tmp_path / "fakehome"):
+            result = _health_mod._check_skill_registration()
+        assert result["status"] == "stale"
+
 
 # =============================================================================
 # Tests for health_check
@@ -7871,6 +8262,81 @@ class TestCheckSkillRegistration:
 
 class TestHealthCheck:
     """Tests for the health_check() MCP tool."""
+
+    @pytest.fixture(autouse=True)
+    def no_suno_server(self, monkeypatch):
+        """By default no Suno MCP server is registered anywhere; tests that want one patch this."""
+        monkeypatch.setattr(_health_mod._mcp_registrations, "find_servers",
+                            lambda host, project=None, *, include_codex=True: [])
+
+    @pytest.mark.parametrize("venv_status,collisions,expected", [
+        ("ok", [], "ok"),
+        ("stale", [], "warn"),
+        ("no_venv", [], "fail"),
+        ("ok", [{"slug": "duplicate"}], "warn"),
+    ])
+    def test_codex_checks_health_without_claiming_registration(
+        self, tmp_path, venv_status, collisions, expected,
+    ):
+        plugin_root = tmp_path / "installed plugin"
+        skill = plugin_root / "skills" / "resume" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: resume\n---\n", encoding="utf-8")
+        state = _fresh_state()
+        state["album_collisions"] = collisions
+        with patch.object(_shared_mod, "PLUGIN_ROOT", plugin_root), \
+             patch.object(_shared_mod, "cache", MockStateCache(state)), \
+             patch.object(_health_mod, "check_venv_health", return_value=json.dumps({
+                 "status": venv_status, "checked": 1,
+             })), \
+             patch.object(_health_mod, "_find_plugin_cache_dir",
+                          side_effect=AssertionError("Codex must not inspect Claude cache")):
+            result = json.loads(_run(_health_mod.health_check(runtime="codex")))
+        assert result["status"] == expected
+        assert result["venv"]["status"] == venv_status
+        assert result["skills"]["status"] == "not_checked"
+        assert result["skills"]["source_count"] == 1
+        assert "ok_count" not in result["skills"]
+        assert "fix_message" not in result["skills"]
+        skill_check = next(check for check in result["checks"] if check["name"] == "skills")
+        assert skill_check["status"] == "info"
+        assert result["collisions"]["status"] == ("collision" if collisions else "ok")
+        if collisions:
+            assert "$bitwize-music:rename" in result["collisions"]["fix"]
+
+    def test_codex_missing_source_skills_fails(self, tmp_path):
+        with patch.object(_shared_mod, "PLUGIN_ROOT", tmp_path), \
+             patch.object(_shared_mod, "cache", MockStateCache()), \
+             patch.object(_health_mod, "check_venv_health",
+                          return_value=json.dumps({"status": "ok"})):
+            result = json.loads(_run(_health_mod.health_check(runtime="codex")))
+        assert result["status"] == "fail"
+        assert result["skills"]["source_count"] == 0
+
+    def test_codex_suno_check_uses_the_active_profile(self, monkeypatch):
+        # A registration in Claude's user settings says nothing about this Codex profile.
+        monkeypatch.setattr(_health_mod._mcp_registrations, "find_servers", lambda host: [
+            {"name": "claude-only", "scope": "user", "url": _health_mod.SUNO_MCP_URL},
+        ])
+        state = _fresh_state()
+        state["config"]["generation"] = {"suno_mcp_reminder": False}
+        with patch.object(_shared_mod, "cache", MockStateCache(state)):
+            result = json.loads(_run(_health_mod.health_check(runtime="codex")))
+
+        assert result["suno"]["status"] == "not_checked"
+        assert result["suno"]["reminder"] is False
+        check = next(check for check in result["checks"] if check["name"] == "suno")
+        assert check["status"] == "info"
+        assert "codex mcp list" in check["detail"]
+        assert "fix" not in check
+
+    def test_suno_reminder_reads_config_before_the_first_rebuild(self, tmp_path, monkeypatch):
+        config = tmp_path / "config.yaml"
+        config.write_text("generation:\n  suno_mcp_reminder: false\n", encoding="utf-8")
+        monkeypatch.setattr(_health_mod.indexer, "CONFIG_FILE", config)
+        with patch.object(_shared_mod, "cache", MockStateCache({})):
+            result = json.loads(_run(_health_mod.health_check(runtime="codex")))
+        assert result["suno"]["reminder"] is False
 
     def test_all_ok(self, tmp_path):
         """Both venv and skills ok returns overall ok."""
@@ -7912,13 +8378,16 @@ class TestHealthCheck:
             result = json.loads(_run(_health_mod.health_check()))
 
         assert result["status"] == "ok"
-        assert len(result["checks"]) == 3
+        assert len(result["checks"]) == 4
         assert result["checks"][0]["name"] == "venv"
         assert result["checks"][0]["status"] == "ok"
         assert result["checks"][1]["name"] == "skills"
         assert result["checks"][1]["status"] == "ok"
         assert result["checks"][2]["name"] == "collisions"
         assert result["checks"][2]["status"] == "ok"
+        # Suno's server is optional: its absence is "info" and never lowers the overall status.
+        assert result["checks"][3]["name"] == "suno"
+        assert result["checks"][3]["status"] == "info"
 
     def test_stale_skills_returns_warn(self, tmp_path):
         """Stale skills with ok venv returns overall warn."""
@@ -7996,6 +8465,91 @@ class TestHealthCheck:
         assert "skills" in result
         assert "status" in result["venv"]
         assert "status" in result["skills"]
+
+    def test_suno_missing_shape(self, tmp_path):
+        """No Suno MCP server registered: status "missing" with the add command and the sign-in step."""
+        plugin_root = tmp_path / "plugin"
+        (plugin_root / "skills").mkdir(parents=True)
+        fakehome = tmp_path / "fakehome"
+        (fakehome / ".bitwize-music").mkdir(parents=True)
+
+        with patch.object(_shared_mod, "PLUGIN_ROOT", plugin_root), \
+             patch.object(Path, "home", return_value=fakehome), \
+             patch.object(_shared_mod, "cache", MockStateCache(_fresh_state())):
+            result = json.loads(_run(_health_mod.health_check()))
+
+        suno = result["suno"]
+        assert suno["status"] == "missing"
+        assert suno["servers"] == []
+        assert suno["reminder"] is True
+        assert suno["fix"]["add"] == "claude mcp add --transport http suno https://api.suno.com/mcp"
+        assert "/mcp" in suno["fix"]["then"]
+        assert "--scope user" in suno["fix"]["everywhere"]
+        check = next(c for c in result["checks"] if c["name"] == "suno")
+        assert check["status"] == "info"
+        assert check["fix"] == suno["fix"]["add"]
+        assert "optional" in check["detail"]
+
+    def test_suno_configured_shape(self, tmp_path):
+        """A registered Suno server, whatever its name, gives "configured" with name and scope."""
+        plugin_root = tmp_path / "plugin"
+        (plugin_root / "skills").mkdir(parents=True)
+        fakehome = tmp_path / "fakehome"
+        (fakehome / ".bitwize-music").mkdir(parents=True)
+        servers = [{"name": "music-api", "scope": "user", "url": "https://api.suno.com/mcp"}]
+
+        with patch.object(_shared_mod, "PLUGIN_ROOT", plugin_root), \
+             patch.object(Path, "home", return_value=fakehome), \
+             patch.object(_shared_mod, "cache", MockStateCache(_fresh_state())), \
+             patch.object(_health_mod._mcp_registrations, "find_servers",
+                          return_value=servers) as find_servers:
+            result = json.loads(_run(_health_mod.health_check()))
+
+        find_servers.assert_called_once_with("api.suno.com", include_codex=False)
+        assert result["suno"]["status"] == "configured"
+        assert result["suno"]["servers"] == servers
+        assert "fix" not in result["suno"]
+        check = next(c for c in result["checks"] if c["name"] == "suno")
+        assert check["status"] == "ok"
+        assert "'music-api'" in check["detail"]
+        assert "(user)" in check["detail"]
+        assert "fix" not in check
+
+    def test_suno_reminder_follows_the_config(self, tmp_path):
+        """generation.suno_mcp_reminder: false turns the reminder flag off; detection still runs."""
+        plugin_root = tmp_path / "plugin"
+        (plugin_root / "skills").mkdir(parents=True)
+        fakehome = tmp_path / "fakehome"
+        (fakehome / ".bitwize-music").mkdir(parents=True)
+        state = _fresh_state()
+        state.setdefault("config", {})["generation"] = {"suno_mcp_reminder": False}
+
+        with patch.object(_shared_mod, "PLUGIN_ROOT", plugin_root), \
+             patch.object(Path, "home", return_value=fakehome), \
+             patch.object(_shared_mod, "cache", MockStateCache(state)):
+            result = json.loads(_run(_health_mod.health_check()))
+
+        assert result["suno"]["status"] == "missing"
+        assert result["suno"]["reminder"] is False
+        assert "fix" in result["suno"]
+
+    def test_suno_without_a_state_cache(self, tmp_path, monkeypatch):
+        """No cache at all: detection still answers, and the reminder defaults to on."""
+        plugin_root = tmp_path / "plugin"
+        (plugin_root / "skills").mkdir(parents=True)
+        fakehome = tmp_path / "fakehome"
+        (fakehome / ".bitwize-music").mkdir(parents=True)
+        monkeypatch.setattr(_health_mod.indexer, "CONFIG_FILE", fakehome / ".bitwize-music" / "config.yaml")
+
+        with patch.object(_shared_mod, "PLUGIN_ROOT", plugin_root), \
+             patch.object(Path, "home", return_value=fakehome), \
+             patch.object(_shared_mod, "cache", None):
+            result = json.loads(_run(_health_mod.health_check()))
+
+        assert result["suno"] == {
+            "status": "missing", "servers": [], "reminder": True,
+            "fix": result["suno"]["fix"],
+        }
 
     def test_collisions_ok_shape(self, tmp_path):
         """Empty album_collisions yields the {"status": "ok"} section."""
@@ -9081,7 +9635,8 @@ class TestDetectPhase:
 
     def test_complete_album(self):
         album = {"status": "Complete", "tracks": {}}
-        assert _core_mod._detect_phase(album) == "Ready to Release"
+        # #679 item 10: the resume skill's table — Complete is "Mastering".
+        assert _core_mod._detect_phase(album) == "Mastering"
 
     def test_concept_album(self):
         album = {"status": "Concept", "tracks": {}}
@@ -9109,7 +9664,7 @@ class TestDetectPhase:
                 "02": {"status": "Final", "sources_verified": "Verified"},
             },
         }
-        assert _core_mod._detect_phase(album) == "Source Verification"
+        assert _core_mod._detect_phase(album) == "Verification"  # #679 item 10: skills/resume/SKILL.md Step 4
 
     def test_all_final(self):
         album = {
@@ -9119,10 +9674,12 @@ class TestDetectPhase:
                 "02": {"status": "Final", "sources_verified": "N/A"},
             },
         }
-        assert _core_mod._detect_phase(album) == "Ready to Release"
+        # #679 item 10: all tracks Final → import audio, then master.
+        assert _core_mod._detect_phase(album) == "Mastering"
 
     def test_all_generated_none_final(self):
-        """All tracks generated but none final -> Mastering."""
+        """All tracks generated but none final -> Review & Approve (#679 item 10:
+        the resume skill says listen and mark keepers ✓ first; this used to say Mastering)."""
         album = {
             "status": "In Progress",
             "tracks": {
@@ -9130,10 +9687,11 @@ class TestDetectPhase:
                 "02": {"status": "Generated", "sources_verified": "N/A"},
             },
         }
-        assert _core_mod._detect_phase(album) == "Mastering"
+        assert _core_mod._detect_phase(album) == "Review & Approve"
 
-    def test_mixed_generated_and_final_partial(self):
-        """Some generated + some final but not all -> Generating."""
+    def test_not_started_track_among_generated_and_final_is_writing(self):
+        """A Not Started track among Generated and Final ones -> Writing
+        (#679 item 10: renamed — it never tested "Generating")."""
         album = {
             "status": "In Progress",
             "tracks": {
@@ -9145,14 +9703,10 @@ class TestDetectPhase:
         # not_started > 0 -> Writing (checked before generated)
         assert _core_mod._detect_phase(album) == "Writing"
 
-    def test_sources_verified_status_falls_through_counters(self):
-        """Tracks with status 'Sources Verified' are not counted by any
-        specific counter variable, but reach 'Ready to Generate' because
-        not_started=0, in_progress=0, generated=0, final=0.
-
-        Documents the edge case in _detect_phase where 'Sources Verified'
-        and 'Sources Pending' statuses are not explicitly counted.
-        """
+    def test_sources_verified_tracks_are_ready_to_write(self):
+        """Every track at status 'Sources Verified' (none written yet) is
+        'Ready to Write' — the resume skill's "Sources Verified → Ready to
+        Write" (#679 item 10: renamed; it never reached 'Ready to Generate')."""
         album = {
             "status": "In Progress",
             "tracks": {
@@ -9173,7 +9727,7 @@ class TestDetectPhase:
                 "02": {"status": "Sources Pending", "sources_verified": "Pending"},
             },
         }
-        assert _core_mod._detect_phase(album) == "Source Verification"
+        assert _core_mod._detect_phase(album) == "Verification"  # #679 item 10: skills/resume/SKILL.md Step 4
 
     def test_generating_phase(self):
         """Some generated but not all completed -> Generating."""
@@ -9189,8 +9743,10 @@ class TestDetectPhase:
         # generated=2, final=1, total=4, (generated+final)=3 < 4 -> Generating
         assert _core_mod._detect_phase(album) == "Generating"
 
-    def test_in_progress_fallthrough(self):
-        """Mixed statuses that don't fit any specific phase fall through."""
+    def test_some_final_rest_generated_is_review(self):
+        """All generated, some Final -> Review & Approve: the resume skill's
+        "All tracks generated, some Final → Review track [name]" (#679 item 10;
+        this used to fall through to 'In Progress')."""
         album = {
             "status": "In Progress",
             "tracks": {
@@ -9198,11 +9754,22 @@ class TestDetectPhase:
                 "02": {"status": "Generated", "sources_verified": "N/A"},
             },
         }
-        # generated=1, final=1, total=2, generated+final=2 == total
-        # generated > 0 and final > 0 -> doesn't match "generated > 0 and final == 0"
-        # final != total (final=1, total=2)
-        # Falls through to "In Progress"
-        assert _core_mod._detect_phase(album) == "In Progress"
+        assert _core_mod._detect_phase(album) == "Review & Approve"
+
+    def test_research_complete_with_pending_sources_is_verification(self):
+        album = {
+            "status": "Research Complete",
+            "tracks": {"01": {"status": "Sources Pending", "sources_verified": "❌ Pending"}},
+        }
+        assert _core_mod._detect_phase(album) == "Verification"
+
+    def test_unverified_value_other_than_pending_is_verification(self):
+        """#679 item 1: 'Not verified' is still waiting for a human."""
+        album = {
+            "status": "In Progress",
+            "tracks": {"01": {"status": "In Progress", "sources_verified": "Not verified"}},
+        }
+        assert _core_mod._detect_phase(album) == "Verification"
 
 
 class TestGetTrackEdgeCases:
@@ -9723,11 +10290,11 @@ class TestUpdateAlbumStatusEdgeCases:
 
         state = _fresh_state()
         state["albums"]["test-album"]["path"] = str(tmp_path)
-        state["albums"]["test-album"]["tracks"]["02-second-track"]["status"] = "Generated"
+        state["albums"]["test-album"]["tracks"]["02-second-track"]["status"] = "Final"  # #679 item 4: Complete = all Final
         mock_cache = MockStateCache(state)
 
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status("test-album", "complete")))
         assert result["success"] is True
 
@@ -9742,7 +10309,7 @@ class TestUpdateAlbumStatusEdgeCases:
         """Missing README.md returns error."""
         state = _fresh_state()
         state["albums"]["test-album"]["path"] = str(tmp_path)
-        state["albums"]["test-album"]["tracks"]["02-second-track"]["status"] = "Generated"
+        state["albums"]["test-album"]["tracks"]["02-second-track"]["status"] = "Final"  # #679 item 4: Complete = all Final
         mock_cache = MockStateCache(state)
         # tmp_path exists but has no README.md
         with patch.object(_shared_mod, "cache", mock_cache):
@@ -9798,8 +10365,34 @@ class TestAlbumTrackConsistencyCheck:
         with patch.object(_shared_mod, "cache", mock_cache):
             result = json.loads(_run(server.update_album_status("test-album", "Complete")))
         assert "error" in result
-        assert "below 'Generated'" in result["error"]
+        assert "not Final" in result["error"]
         assert "02-track" in result["error"]
+
+    def test_complete_blocked_track_generated(self, tmp_path):
+        """#679 item 4: Complete means ALL tracks Final — a Generated one blocks."""
+        mock_cache, readme = self._make_cache_with_tracks(tmp_path, "In Progress", {
+            "01-track": "Final",
+            "02-track": "Generated",
+        })
+        with patch.object(_shared_mod, "cache", mock_cache), \
+             _patch_write_state() as mock_write:
+            result = json.loads(_run(server.update_album_status("test-album", "Complete")))
+        assert "error" in result
+        assert "not Final" in result["error"]
+        assert "02-track" in result["error"]
+        assert "| **Status** | In Progress |" in readme.read_text()
+        mock_write.assert_not_called()
+
+    def test_force_still_allows_complete_with_generated_tracks(self, tmp_path):
+        """force=True stays the recovery override for the Complete rule."""
+        mock_cache, _ = self._make_cache_with_tracks(tmp_path, "In Progress", {
+            "01-track": "Generated",
+        })
+        with patch.object(_shared_mod, "cache", mock_cache), \
+             _patch_write_state():
+            result = json.loads(_run(server.update_album_status(
+                "test-album", "Complete", force=True)))
+        assert result["success"] is True
 
     def test_released_blocked_track_not_final(self, tmp_path):
         """Album 'Released' blocked when any track is not 'Final'."""
@@ -9814,13 +10407,14 @@ class TestAlbumTrackConsistencyCheck:
         assert "02-track" in result["error"]
 
     def test_passes_when_tracks_at_correct_levels(self, tmp_path):
-        """Album transitions succeed when all tracks meet requirements."""
+        """Album transitions succeed when all tracks meet requirements
+        (Complete: every track Final — #679 item 4)."""
         mock_cache, _ = self._make_cache_with_tracks(tmp_path, "In Progress", {
-            "01-track": "Generated",
+            "01-track": "Final",
             "02-track": "Final",
         })
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status("test-album", "Complete")))
         assert result["success"] is True
 
@@ -9828,7 +10422,7 @@ class TestAlbumTrackConsistencyCheck:
         """Albums with no tracks pass consistency check at any status."""
         mock_cache, _ = self._make_cache_with_tracks(tmp_path, "In Progress", {})
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status("test-album", "Complete")))
         assert result["success"] is True
 
@@ -9838,7 +10432,7 @@ class TestAlbumTrackConsistencyCheck:
             "01-track": "Not Started",
         })
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status(
                 "test-album", "Complete", force=True
             )))
@@ -9850,7 +10444,7 @@ class TestAlbumTrackConsistencyCheck:
             "01-track": "Not Started",
         })
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status(
                 "test-album", "Research Complete"
             )))
@@ -9861,14 +10455,22 @@ class TestAlbumTrackConsistencyCheck:
 class TestReleaseReadinessGate:
     """Tests for release readiness gate in update_album_status."""
 
-    def _make_release_env(self, tmp_path, has_audio=True, has_mastered=True, has_art=True):
-        """Create a mock cache with album at Complete, all tracks Final, and audio dirs."""
+    def _make_release_env(self, tmp_path, has_audio=True, has_mastered=True, has_art=True,
+                          release_date="2026-03-01"):
+        """Create a mock cache with album at Complete, all tracks Final, and audio dirs.
+
+        The README carries ``release_date`` (pass None for none): Released
+        requires one (#679 item 7).
+        """
         album_dir = tmp_path / "album"
         readme_path = album_dir / "README.md"
         readme_path.parent.mkdir(parents=True)
-        readme_path.write_text(_SAMPLE_ALBUM_README.replace(
+        readme = _SAMPLE_ALBUM_README.replace(
             "| **Status** | In Progress |", "| **Status** | Complete |"
-        ))
+        )
+        if release_date:
+            readme = readme.replace("explicit: false\n", f'explicit: false\nrelease_date: "{release_date}"\n', 1)
+        readme_path.write_text(readme)
 
         # Create real track file with valid streaming lyrics
         tracks_dir = album_dir / "tracks"
@@ -9900,8 +10502,41 @@ class TestReleaseReadinessGate:
                 "explicit": False, "sources_verified": "N/A", "mtime": 1234567890.0,
             },
         }
+        state["albums"]["test-album"]["release_date"] = release_date
         state["config"]["audio_root"] = str(tmp_path / "audio")
         return MockStateCache(state)
+
+    def test_released_blocked_without_release_date(self, tmp_path):
+        """#679 item 7: Released needs release_date in the README frontmatter."""
+        mock_cache = self._make_release_env(tmp_path, release_date=None)
+        with patch.object(_shared_mod, "cache", mock_cache), \
+             _patch_write_state() as mock_write:
+            result = json.loads(_run(server.update_album_status("test-album", "Released")))
+        assert "error" in result
+        assert result["issues"] == [
+            "No release_date in the album README frontmatter — set it with "
+            'update_album_field(album_slug, "release-date", "YYYY-MM-DD") first'
+        ]
+        readme = Path(mock_cache.get_state()["albums"]["test-album"]["path"]) / "README.md"
+        assert "| **Status** | Complete |" in readme.read_text()
+        mock_write.assert_not_called()
+
+    def test_release_date_read_from_readme_when_state_is_stale(self, tmp_path):
+        """A date set since the last rebuild (README only) counts."""
+        mock_cache = self._make_release_env(tmp_path)
+        mock_cache.get_state()["albums"]["test-album"]["release_date"] = None
+        with patch.object(_shared_mod, "cache", mock_cache), \
+             _patch_write_state():
+            result = json.loads(_run(server.update_album_status("test-album", "Released")))
+        assert result["success"] is True
+
+    def test_force_releases_without_release_date(self, tmp_path):
+        mock_cache = self._make_release_env(tmp_path, release_date=None)
+        with patch.object(_shared_mod, "cache", mock_cache), \
+             _patch_write_state():
+            result = json.loads(_run(server.update_album_status(
+                "test-album", "Released", force=True)))
+        assert result["success"] is True
 
     def test_released_blocked_no_audio(self, tmp_path):
         """Released blocked when no audio directory."""
@@ -9932,7 +10567,7 @@ class TestReleaseReadinessGate:
         """Released passes when all prerequisites met."""
         mock_cache = self._make_release_env(tmp_path)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status("test-album", "Released")))
         assert result["success"] is True
 
@@ -9940,7 +10575,7 @@ class TestReleaseReadinessGate:
         """force=True bypasses all release checks."""
         mock_cache = self._make_release_env(tmp_path, has_audio=False, has_mastered=False, has_art=False)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status(
                 "test-album", "Released", force=True
             )))
@@ -9985,9 +10620,43 @@ class TestReleaseReadinessGate:
         """Released passes when streaming lyrics are valid (no placeholders)."""
         mock_cache = self._make_release_env(tmp_path)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status("test-album", "Released")))
         assert result["success"] is True
+
+    def _readme_text(self, mock_cache):
+        album_path = mock_cache.get_state()["albums"]["test-album"]["path"]
+        return (Path(album_path) / "README.md").read_text(encoding="utf-8")
+
+    def test_released_blocked_when_the_audio_dir_cannot_be_resolved(self, tmp_path):
+        """An unresolvable audio dir is reported among the issues, not raised."""
+        mock_cache = self._make_release_env(tmp_path)
+        state = mock_cache.get_state()
+        state["albums"]["test-album"]["genre"] = "../outside"
+        state["albums"]["test-album"]["tracks"]["01-track"]["explicit"] = True
+        before = self._readme_text(mock_cache)
+        with patch.object(_shared_mod, "cache", mock_cache):
+            result = json.loads(_run(server.update_album_status("test-album", "Released")))
+        # The other checks still run and are reported with it.
+        assert result["error"] == "Cannot release album — 2 issue(s) found"
+        assert result["issues"][0].startswith("Could not resolve audio directory: ")
+        assert result["issues"][1] == "Album not marked explicit but 1 track(s) are: 01-track"
+        assert self._readme_text(mock_cache) == before
+        assert state["albums"]["test-album"]["status"] == "Complete"
+
+    def test_released_blocked_when_a_track_file_cannot_be_read(self, tmp_path):
+        mock_cache = self._make_release_env(tmp_path)
+        state = mock_cache.get_state()
+        track_path = Path(state["albums"]["test-album"]["tracks"]["01-track"]["path"])
+        track_path.write_bytes(b"# Track \xff\n\n## Streaming Lyrics\n\n```\nA real lyric\n```\n")
+        before = self._readme_text(mock_cache)
+        with patch.object(_shared_mod, "cache", mock_cache):
+            result = json.loads(_run(server.update_album_status("test-album", "Released")))
+        assert result["issues"] == [
+            "Streaming lyrics not ready for 1 track(s): 01-track: cannot read track file",
+        ]
+        assert self._readme_text(mock_cache) == before
+        assert state["albums"]["test-album"]["status"] == "Complete"
 
 
 @pytest.mark.unit
@@ -10023,7 +10692,7 @@ class TestDocumentaryAlbumSourcePath:
         """Concept → In Progress allowed when no SOURCES.md exists."""
         mock_cache = self._make_cache_with_album(tmp_path, has_sources=False, status="Concept")
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status("test-album", "In Progress")))
         assert result["success"] is True
 
@@ -10031,7 +10700,7 @@ class TestDocumentaryAlbumSourcePath:
         """Concept → Research Complete works fine even with SOURCES.md."""
         mock_cache = self._make_cache_with_album(tmp_path, has_sources=True, status="Concept")
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status("test-album", "Research Complete")))
         assert result["success"] is True
 
@@ -10039,7 +10708,7 @@ class TestDocumentaryAlbumSourcePath:
         """force=True bypasses the documentary album check."""
         mock_cache = self._make_cache_with_album(tmp_path, has_sources=True, status="Concept")
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status(
                 "test-album", "In Progress", force=True
             )))
@@ -10051,7 +10720,7 @@ class TestDocumentaryAlbumSourcePath:
         state = mock_cache.get_state()
         state["config"]["generation"] = {"require_source_path_for_documentary": False}
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status("test-album", "In Progress")))
         assert result["success"] is True
 
@@ -10097,12 +10766,8 @@ class TestDetectPhaseAdditional:
         assert _core_mod._detect_phase(album) == "Ready to Write"
 
     def test_mixed_generated_final_equals_total(self):
-        """When generated + final == total but generated > 0 and final > 0,
-        falls through to 'In Progress' because:
-        - generated > 0 and (generated+final) < total is False
-        - generated > 0 and final == 0 is False
-        - final == total is False (final < total)
-        """
+        """generated + final == total with both > 0 -> Review & Approve
+        (#679 item 10: the resume skill's decision tree; was 'In Progress')."""
         album = {
             "status": "In Progress",
             "tracks": {
@@ -10110,12 +10775,7 @@ class TestDetectPhaseAdditional:
                 "02": {"status": "Final", "sources_verified": "N/A"},
             },
         }
-        # generated=1, final=1, total=2
-        # generated+final=2 == total, so "Generating" check fails
-        # generated>0 and final==0 is False
-        # final==total is False (1!=2)
-        # Falls through to "In Progress"
-        assert _core_mod._detect_phase(album) == "In Progress"
+        assert _core_mod._detect_phase(album) == "Review & Approve"
 
 
 class TestValidateAlbumStructureEdgeCases:
@@ -10279,9 +10939,9 @@ class TestGetLyricsStatsEdgeCases:
         with patch.object(_shared_mod, "cache", mock_cache):
             result = json.loads(_run(server.get_lyrics_stats("test-album", "01")))
         assert result["found"] is True
-        # Default target is 150-350
-        assert result["target"]["min"] == 150
-        assert result["target"]["max"] == 350
+        # Default target is 220-400 (the reference's default 3:30-5:00 duration)
+        assert result["target"]["min"] == 220
+        assert result["target"]["max"] == 400
 
     def test_empty_lyrics_shows_empty_status(self, tmp_path):
         """Track without a Lyrics Box section shows EMPTY status."""
@@ -10561,17 +11221,75 @@ class TestTrackStatusTransitionEnforcement:
         """Not Started → Sources Pending is allowed."""
         mock_cache, _ = self._make_cache_with_status(tmp_path, "Not Started")
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "status", "Sources Pending"
             )))
         assert result["success"] is True
 
+    def _album_dir(self, tmp_path, mock_cache, research_file=None):
+        """Give test-album a real folder; with *research_file*, a documentary one."""
+        album_dir = tmp_path / "album"
+        album_dir.mkdir()
+        (album_dir / "README.md").write_text("# Album\n")
+        if research_file:
+            (album_dir / research_file).write_text("# Research\n")
+        mock_cache.get_state()["albums"]["test-album"]["path"] = str(album_dir)
+
     def test_valid_skip_not_started_to_in_progress(self, tmp_path):
-        """Not Started → In Progress is allowed (non-documentary albums)."""
+        """Not Started → In Progress is allowed (non-documentary albums).
+
+        #679 item 6: the fixture used to be a documentary track (sources
+        Pending) on an album path that may not exist; it is now what the
+        docstring says — an album that keeps no research, a track with no
+        sources (N/A, as create_track writes it).
+        """
         mock_cache, _ = self._make_cache_with_status(tmp_path, "Not Started")
+        self._album_dir(tmp_path, mock_cache)
+        mock_cache.get_state()["albums"]["test-album"]["tracks"]["01-test-track"][
+            "sources_verified"] = "N/A"
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
+            result = json.loads(_run(server.update_track_field(
+                "test-album", "01-test-track", "status", "In Progress"
+            )))
+        assert result["success"] is True
+
+    def test_non_documentary_album_unaffected_by_template_pending(self, tmp_path):
+        """An album without research keeps the old skip even when a track still
+        shows the template's "❌ Pending" (albums made before create_track wrote N/A)."""
+        mock_cache, _ = self._make_cache_with_status(tmp_path, "Not Started")
+        self._album_dir(tmp_path, mock_cache)
+        with patch.object(_shared_mod, "cache", mock_cache), \
+             _patch_write_state():
+            result = json.loads(_run(server.update_track_field(
+                "test-album", "01-test-track", "status", "In Progress"
+            )))
+        assert result["success"] is True
+
+    @pytest.mark.parametrize("research_file", ["SOURCES.md", "RESEARCH.md"])
+    def test_documentary_track_cannot_skip_verification(self, tmp_path, research_file):
+        """#679 item 6: on an album that keeps research, a track whose sources are
+        not verified cannot skip Not Started → In Progress."""
+        mock_cache, track_file = self._make_cache_with_status(tmp_path, "Not Started")
+        self._album_dir(tmp_path, mock_cache, research_file)
+        with patch.object(_shared_mod, "cache", mock_cache), \
+             _patch_write_state() as mock_write:
+            result = json.loads(_run(server.update_track_field(
+                "test-album", "01-test-track", "status", "In Progress"
+            )))
+        assert "error" in result
+        assert "sources are not verified" in result["error"]
+        assert "| **Status** | Not Started |" in track_file.read_text()
+        mock_write.assert_not_called()
+
+    def test_documentary_track_with_verified_sources_may_start(self, tmp_path):
+        mock_cache, _ = self._make_cache_with_status(tmp_path, "Not Started")
+        self._album_dir(tmp_path, mock_cache, "RESEARCH.md")
+        mock_cache.get_state()["albums"]["test-album"]["tracks"]["01-test-track"][
+            "sources_verified"] = "Verified (2026-01-01)"
+        with patch.object(_shared_mod, "cache", mock_cache), \
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "status", "In Progress"
             )))
@@ -10603,7 +11321,7 @@ class TestTrackStatusTransitionEnforcement:
         """force=True allows any transition."""
         mock_cache, _ = self._make_cache_with_status(tmp_path, "Not Started")
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "status", "Final", force=True
             )))
@@ -10633,7 +11351,7 @@ class TestAlbumStatusTransitionEnforcement:
         """Concept → Research Complete is allowed."""
         mock_cache, _ = self._make_cache_with_album_status(tmp_path, "Concept")
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status(
                 "test-album", "Research Complete"
             )))
@@ -10675,18 +11393,51 @@ class TestAlbumStatusTransitionEnforcement:
                 "02-second-track": "Sources Verified",
             }
         )
+        # #679 item 6: the tracks' Sources Verified field decides, so the
+        # fixture's verified tracks carry a verified field, not just a status.
+        for track in mock_cache.get_state()["albums"]["test-album"]["tracks"].values():
+            track["sources_verified"] = "Verified (2026-01-01)"
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status(
                 "test-album", "Sources Verified"
             )))
+        assert result["success"] is True
+
+    def test_sources_verified_gate_reads_the_field_not_the_status(self, tmp_path):
+        """#679 item 6: a verified track still at status Sources Pending does not
+        block; an In Progress track whose sources are pending does."""
+        mock_cache, readme = self._make_cache_with_album_status(
+            tmp_path, "Research Complete",
+            track_statuses={
+                "01-first-track": "Sources Pending",
+                "02-second-track": "In Progress",
+            }
+        )
+        tracks = mock_cache.get_state()["albums"]["test-album"]["tracks"]
+        tracks["01-first-track"]["sources_verified"] = "Verified (2026-01-01)"
+        tracks["02-second-track"]["sources_verified"] = "Pending"
+        with patch.object(_shared_mod, "cache", mock_cache), \
+             _patch_write_state():
+            blocked = json.loads(_run(server.update_album_status(
+                "test-album", "Sources Verified")))
+        assert "still unverified" in blocked["error"]
+        assert "02-second-track" in blocked["error"]
+        assert "01-first-track" not in blocked["error"]
+        assert "| **Status** | Research Complete |" in readme.read_text()
+
+        tracks["02-second-track"]["sources_verified"] = "N/A"
+        with patch.object(_shared_mod, "cache", mock_cache), \
+             _patch_write_state():
+            result = json.loads(_run(server.update_album_status(
+                "test-album", "Sources Verified")))
         assert result["success"] is True
 
     def test_force_override_bypasses_album_validation(self, tmp_path):
         """force=True allows any album transition."""
         mock_cache, _ = self._make_cache_with_album_status(tmp_path, "Concept")
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state"):
+             _patch_write_state():
             result = json.loads(_run(server.update_album_status(
                 "test-album", "Released", force=True
             )))
@@ -11149,24 +11900,24 @@ class TestDetectPhaseAdditionalRound5:
         assert _core_mod._detect_phase(album) == "Writing"
 
     def test_single_track_generated(self):
-        """Single generated track = Mastering (all generated, none final)."""
+        """Single generated track = Review & Approve (#679 item 10)."""
         album = {
             "status": "In Progress",
             "tracks": {
                 "01": {"status": "Generated", "sources_verified": "N/A"},
             },
         }
-        assert _core_mod._detect_phase(album) == "Mastering"
+        assert _core_mod._detect_phase(album) == "Review & Approve"
 
     def test_single_track_final(self):
-        """Single final track = Ready to Release."""
+        """Single final track = Mastering (#679 item 10)."""
         album = {
             "status": "In Progress",
             "tracks": {
                 "01": {"status": "Final", "sources_verified": "N/A"},
             },
         }
-        assert _core_mod._detect_phase(album) == "Ready to Release"
+        assert _core_mod._detect_phase(album) == "Mastering"
 
     def test_all_in_progress(self):
         """All tracks in progress = Writing."""
@@ -11245,7 +11996,7 @@ class TestUpdateTrackFieldNonStatusFields:
         }
         mock_cache = MockStateCache(state)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "suno-link",
                 "[Listen](https://suno.com/song/abc)"
@@ -11270,7 +12021,7 @@ class TestUpdateTrackFieldNonStatusFields:
         }
         mock_cache = MockStateCache(state)
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "sources-verified",
                 "✅ Verified (2026-02-10)", force=True,
@@ -11330,12 +12081,43 @@ class TestSourceVerificationGate:
             tmp_path, _SAMPLE_TRACK_MD, album_has_sources=True
         )
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "sources_verified",
                 "✅ Verified (2026-02-19)"
             )))
         assert result["success"] is True
+
+    def test_passes_with_research_md(self, tmp_path):
+        """Links in RESEARCH.md count: plugin-rules allows either file (#683)."""
+        mock_cache, track_file = self._make_cache_with_track_and_album(
+            tmp_path, _SAMPLE_TRACK_MD, album_has_sources=False
+        )
+        (tmp_path / "album" / "RESEARCH.md").write_text(
+            "# Research\n\n- [Archive](https://example.org/doc) — primary source\n"
+        )
+        with patch.object(_shared_mod, "cache", mock_cache), \
+             _patch_write_state():
+            result = json.loads(_run(server.update_track_field(
+                "test-album", "01-test-track", "sources_verified",
+                "✅ Verified (2026-02-19)"
+            )))
+        assert result["success"] is True
+        assert "✅ Verified (2026-02-19)" in track_file.read_text()
+
+    def test_research_md_without_links_still_blocks(self, tmp_path):
+        """A RESEARCH.md with no [text](url) links doesn't clear the gate (#683)."""
+        mock_cache, _ = self._make_cache_with_track_and_album(
+            tmp_path, _SAMPLE_TRACK_MD, album_has_sources=False
+        )
+        (tmp_path / "album" / "RESEARCH.md").write_text("# Research\n\nNotes, no links.\n")
+        with patch.object(_shared_mod, "cache", mock_cache):
+            result = json.loads(_run(server.update_track_field(
+                "test-album", "01-test-track", "sources_verified",
+                "✅ Verified (2026-02-19)"
+            )))
+        assert "no markdown links" in result["error"]
+        assert "RESEARCH.md" in result["error"]
 
     def test_passes_with_inline_source_section(self, tmp_path):
         """Passes when track Source section has markdown links."""
@@ -11344,7 +12126,7 @@ class TestSourceVerificationGate:
             tmp_path, track_with_source, album_has_sources=False
         )
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "sources_verified",
                 "✅ Verified (2026-02-19)"
@@ -11358,7 +12140,7 @@ class TestSourceVerificationGate:
         )
         for val in ["❌ Pending", "N/A", "Pending"]:
             with patch.object(_shared_mod, "cache", mock_cache), \
-                 patch.object(server, "write_state", MagicMock()):
+                 _patch_write_state():
                 result = json.loads(_run(server.update_track_field(
                     "test-album", "01-test-track", "sources_verified", val
                 )))
@@ -11370,10 +12152,43 @@ class TestSourceVerificationGate:
             tmp_path, _SAMPLE_TRACK_MD, album_has_sources=False
         )
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", MagicMock()):
+             _patch_write_state():
             result = json.loads(_run(server.update_track_field(
                 "test-album", "01-test-track", "sources_verified",
                 "✅ Verified (2026-02-19)", force=True,
+            )))
+        assert result["success"] is True
+
+    _UNREADABLE_SOURCES = (
+        b"# Sources \xff\n\n| [Wikipedia](https://en.wikipedia.org/wiki/Test) | Reference |\n"
+    )
+
+    def test_unreadable_sources_md_does_not_count_as_verified(self, tmp_path):
+        """A SOURCES.md that can't be read holds no links the gate can see."""
+        mock_cache, track_file = self._make_cache_with_track_and_album(
+            tmp_path, _SAMPLE_TRACK_MD, album_has_sources=False
+        )
+        (tmp_path / "album" / "SOURCES.md").write_bytes(self._UNREADABLE_SOURCES)
+        before = track_file.read_text(encoding="utf-8")
+        with patch.object(_shared_mod, "cache", mock_cache):
+            result = json.loads(_run(server.update_track_field(
+                "test-album", "01-test-track", "sources_verified",
+                "✅ Verified (2026-02-19)"
+            )))
+        assert "no markdown links" in result["error"]
+        assert track_file.read_text(encoding="utf-8") == before
+
+    def test_unreadable_sources_md_falls_back_to_the_track_source_section(self, tmp_path):
+        track_with_source = _SAMPLE_TRACK_MD + "\n## Source\n\n[Wikipedia](https://en.wikipedia.org/wiki/Test)\n"
+        mock_cache, _ = self._make_cache_with_track_and_album(
+            tmp_path, track_with_source, album_has_sources=False
+        )
+        (tmp_path / "album" / "SOURCES.md").write_bytes(self._UNREADABLE_SOURCES)
+        with patch.object(_shared_mod, "cache", mock_cache), \
+             _patch_write_state():
+            result = json.loads(_run(server.update_track_field(
+                "test-album", "01-test-track", "sources_verified",
+                "✅ Verified (2026-02-19)"
             )))
         assert result["success"] is True
 
@@ -11533,7 +12348,7 @@ class TestRenameAlbum:
         mock_cache = MockStateCache(state)
         mock_write = MagicMock()
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", mock_write):
+             _patch_write_state(mock_write):
             result = json.loads(_run(server.rename_album("test-album", "new-album")))
         assert result["success"] is True
         assert result["old_slug"] == "test-album"
@@ -11546,7 +12361,7 @@ class TestRenameAlbum:
         mock_cache = MockStateCache(state)
         mock_write = MagicMock()
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", mock_write):
+             _patch_write_state(mock_write):
             _run(server.rename_album("test-album", "new-album"))
         # Check state was updated
         albums = mock_cache.get_state()["albums"]
@@ -11562,7 +12377,7 @@ class TestRenameAlbum:
         mock_cache = MockStateCache(state)
         mock_write = MagicMock()
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", mock_write):
+             _patch_write_state(mock_write):
             result = json.loads(_run(server.rename_album(
                 "test-album", "new-album", new_title="My New Album"
             )))
@@ -11581,7 +12396,7 @@ class TestRenameAlbum:
         mock_cache = MockStateCache(state)
         mock_write = MagicMock()
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", mock_write):
+             _patch_write_state(mock_write):
             result = json.loads(_run(server.rename_album("test-album", "cool-new-name")))
         assert result["title"] == "Cool New Name"
 
@@ -11615,7 +12430,7 @@ class TestRenameAlbum:
         mock_cache = MockStateCache(state)
         mock_write = MagicMock()
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", mock_write):
+             _patch_write_state(mock_write):
             result = json.loads(_run(server.rename_album("test-album", "new-album")))
         assert result["audio_moved"] is True
         new_audio = tmp_path / "audio" / "artists" / "test-artist" / "albums" / "electronic" / "new-album"
@@ -11630,7 +12445,7 @@ class TestRenameAlbum:
         mock_cache = MockStateCache(state)
         mock_write = MagicMock()
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", mock_write):
+             _patch_write_state(mock_write):
             result = json.loads(_run(server.rename_album("test-album", "new-album")))
         assert result["success"] is True
         assert result["audio_moved"] is False
@@ -11641,7 +12456,7 @@ class TestRenameAlbum:
         mock_cache = MockStateCache(state)
         mock_write = MagicMock()
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", mock_write):
+             _patch_write_state(mock_write):
             result = json.loads(_run(server.rename_album("test-album", "new-album")))
         assert result["documents_moved"] is True
         new_docs = tmp_path / "docs" / "artists" / "test-artist" / "albums" / "electronic" / "new-album"
@@ -11654,7 +12469,7 @@ class TestRenameAlbum:
         mock_cache = MockStateCache(state)
         mock_write = MagicMock()
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", mock_write):
+             _patch_write_state(mock_write):
             result = json.loads(_run(server.rename_album("test-album", "new-album")))
         assert result["success"] is True
         assert result["documents_moved"] is False
@@ -11665,7 +12480,7 @@ class TestRenameAlbum:
         mock_cache = MockStateCache(state)
         mock_write = MagicMock()
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", mock_write):
+             _patch_write_state(mock_write):
             result = json.loads(_run(server.rename_album("test album", "new_album_name")))
         assert result["success"] is True
         assert result["old_slug"] == "test-album"
@@ -11747,7 +12562,7 @@ class TestRenameTrack:
         mock_cache = MockStateCache(state)
         mock_write = MagicMock()
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", mock_write):
+             _patch_write_state(mock_write):
             result = json.loads(_run(server.rename_track(
                 "test-album", "01-old-track", "01-new-track"
             )))
@@ -11765,7 +12580,7 @@ class TestRenameTrack:
         mock_cache = MockStateCache(state)
         mock_write = MagicMock()
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", mock_write):
+             _patch_write_state(mock_write):
             result = json.loads(_run(server.rename_track(
                 "test-album", "01-old-track", "01-new-track",
                 new_title="New Track Title"
@@ -11781,7 +12596,7 @@ class TestRenameTrack:
         mock_cache = MockStateCache(state)
         mock_write = MagicMock()
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", mock_write):
+             _patch_write_state(mock_write):
             result = json.loads(_run(server.rename_track(
                 "test-album", "01-old-track", "01-cool-new-track"
             )))
@@ -11793,7 +12608,7 @@ class TestRenameTrack:
         mock_cache = MockStateCache(state)
         mock_write = MagicMock()
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", mock_write):
+             _patch_write_state(mock_write):
             _run(server.rename_track(
                 "test-album", "01-old-track", "01-new-track"
             ))
@@ -11865,7 +12680,7 @@ class TestRenameTrack:
         mock_cache = MockStateCache(state)
         mock_write = MagicMock()
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", mock_write):
+             _patch_write_state(mock_write):
             result = json.loads(_run(server.rename_track(
                 "test-album", "01", "01-new-track"
             )))
@@ -11901,7 +12716,7 @@ class TestRenameTrack:
         mock_cache = MockStateCache(state)
         mock_write = MagicMock()
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(server, "write_state", mock_write):
+             _patch_write_state(mock_write):
             result = json.loads(_run(server.rename_track(
                 "test-album", "01_old_track", "01_new_track"
             )))
@@ -12886,6 +13701,33 @@ class TestGeneratePromoVideos:
         assert len(captured_title) == 1
         assert captured_title[0] == "The Real Title"
 
+    @pytest.mark.parametrize("start_s,expected", [(47.5, 47.5), (0.0, 0.0), (-1.0, None)])
+    def test_single_track_start_is_passed_to_the_generator(self, tmp_path, start_s, expected):
+        """start_s picks where the promo passage begins; negative leaves it to the energy analysis."""
+        audio_dir = tmp_path / "artists" / "test-artist" / "albums" / "electronic" / "test-album"
+        audio_dir.mkdir(parents=True)
+        (audio_dir / "album.png").write_bytes(b"")
+        (audio_dir / "01-some-track.wav").write_bytes(b"")
+        state = _fresh_state()
+        state["config"]["audio_root"] = str(tmp_path)
+        state["config"]["artist_name"] = "test-artist"
+        captured = {}
+
+        def mock_generate(**kwargs):
+            captured.update(kwargs)
+            return True
+
+        with patch.object(_shared_mod, "cache", MockStateCache(state)), \
+             patch.object(_processing_helpers, "_check_ffmpeg", return_value=None), \
+             patch("tools.promotion.generate_promo_video.generate_waveform_video",
+                   side_effect=mock_generate), \
+             patch("tools.shared.fonts.find_font", return_value="/fake/font.ttf"):
+            result = json.loads(_run(server.generate_promo_videos(
+                "test-album", track_filename="01-some-track.wav", start_s=start_s,
+            )))
+        assert result["tracks"][0]["success"] is True
+        assert captured["start_time"] == expected
+
 
 # =============================================================================
 # Tests for generate_album_sampler tool
@@ -13437,66 +14279,59 @@ class TestMasterAudioComprehensive:
 
 
 class TestFixDynamicTrackComprehensive:
-    """Comprehensive tests for fix_dynamic_track success path."""
+    """Comprehensive tests for fix_dynamic_track success path.
 
-    def test_successful_fix(self, tmp_path):
-        """Full success path: read WAV, compress, master, write output."""
+    Real audio in, real file out (#681 item 3): the handler now writes the
+    delivery format through ``write_delivery``, so mocking ``soundfile.read``
+    and the loudness meter no longer reaches the code that matters.
+    """
+
+    @staticmethod
+    def _album(tmp_path, name):
+        import numpy as np
+        import soundfile as sf
+
         audio_dir = tmp_path / "artists" / "test-artist" / "albums" / "electronic" / "test-album"
         audio_dir.mkdir(parents=True)
-        (audio_dir / "05-loud-track.wav").write_bytes(b"")
+        rng = np.random.default_rng(7)
+        data = (rng.standard_normal((44100 * 4, 2)) * 0.05).astype(np.float32)
+        sf.write(str(audio_dir / name), data, 44100, subtype="PCM_16")
 
         state = _fresh_state()
         state["config"]["audio_root"] = str(tmp_path)
         state["config"]["artist_name"] = "test-artist"
-        mock_cache = MockStateCache(state)
+        return audio_dir, MockStateCache(state)
 
-        import numpy as np
+    def test_successful_fix(self, tmp_path):
+        """Full success path: read WAV, compress, master, write the delivery file."""
+        import soundfile as sf
 
-        mock_data = np.random.randn(44100, 2).astype(np.float32) * 0.5
+        audio_dir, mock_cache = self._album(tmp_path, "05-loud-track.wav")
 
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(_processing_helpers, "_check_mastering_deps", return_value=None), \
-             patch("soundfile.read", return_value=(mock_data.copy(), 44100)), \
-             patch("soundfile.write") as mock_write, \
-             patch("pyloudnorm.Meter") as mock_meter_cls:
-            mock_meter = MagicMock()
-            mock_meter.integrated_loudness.side_effect = [-22.0, -16.0, -14.0]
-            mock_meter_cls.return_value = mock_meter
-
+             patch.object(_processing_helpers, "_check_mastering_deps", return_value=None):
             result = json.loads(_run(server.fix_dynamic_track("test-album", "05-loud-track.wav")))
 
         assert result["filename"] == "05-loud-track.wav"
-        assert result["original_lufs"] == -22.0
-        assert result["final_lufs"] == -14.0
-        assert "output_path" in result
-        assert "mastered" in result["output_path"]
-        mock_write.assert_called_once()
+        assert result["original_lufs"] < -20.0
+        assert result["final_lufs"] == pytest.approx(-14.0, abs=0.5)
+        out = Path(result["output_path"])
+        assert out.parent == audio_dir / "mastered"
+        info = sf.info(str(out))
+        # No mastering config: the delivery defaults, not the source's 44.1 kHz / 16-bit
+        assert info.samplerate == 96000
+        assert info.subtype == "PCM_24"
 
     def test_creates_mastered_dir(self, tmp_path):
         """Should create mastered/ subdirectory."""
-        audio_dir = tmp_path / "artists" / "test-artist" / "albums" / "electronic" / "test-album"
-        audio_dir.mkdir(parents=True)
-        (audio_dir / "01-track.wav").write_bytes(b"")
-
-        state = _fresh_state()
-        state["config"]["audio_root"] = str(tmp_path)
-        state["config"]["artist_name"] = "test-artist"
-        mock_cache = MockStateCache(state)
-
-        import numpy as np
-        mock_data = np.random.randn(44100, 2).astype(np.float32) * 0.5
+        audio_dir, mock_cache = self._album(tmp_path, "01-track.wav")
 
         with patch.object(_shared_mod, "cache", mock_cache), \
-             patch.object(_processing_helpers, "_check_mastering_deps", return_value=None), \
-             patch("soundfile.read", return_value=(mock_data.copy(), 44100)), \
-             patch("soundfile.write"), \
-             patch("pyloudnorm.Meter") as mock_meter_cls:
-            mock_meter = MagicMock()
-            mock_meter.integrated_loudness.side_effect = [-20.0, -16.0, -14.0]
-            mock_meter_cls.return_value = mock_meter
+             patch.object(_processing_helpers, "_check_mastering_deps", return_value=None):
             _run(server.fix_dynamic_track("test-album", "01-track.wav"))
 
         assert (audio_dir / "mastered").is_dir()
+        assert (audio_dir / "mastered" / "01-track.wav").is_file()
 
 
 class TestMasterWithReferenceComprehensive:
@@ -13526,8 +14361,10 @@ class TestMasterWithReferenceComprehensive:
 
         call_count = [0]
 
-        def side_effect(target, ref, output):
+        def side_effect(target, ref, output, **delivery):
             call_count[0] += 1
+            # The handler passes the delivery format and ceiling (#681 item 4)
+            assert set(delivery) == {"output_bits", "output_sample_rate", "ceiling_db"}
             if "02-bad" in str(target):
                 raise RuntimeError("Processing failed")
 
@@ -15674,6 +16511,35 @@ class TestUpdateFrontmatterBlock:
         assert fm["suno_url"] == "https://suno.com/abc"
         assert fm["sheet_music"]["pdf"] == "url"
 
+    @pytest.mark.parametrize("frontmatter, error", [
+        ('title: "My Track\ngenres: [rock\n', "Cannot parse frontmatter YAML in"),
+        ("- just\n- a list\n", "is not a mapping (got list)"),
+        ("just a string\n", "is not a mapping (got str)"),
+    ], ids=["invalid-yaml", "list", "scalar"])
+    def test_unusable_frontmatter_is_refused_and_the_file_left_alone(
+        self, tmp_path, frontmatter, error,
+    ):
+        md = tmp_path / "track.md"
+        original = f"---\n{frontmatter}---\n\n# My Track\n"
+        md.write_text(original, encoding="utf-8")
+        ok, err = server._update_frontmatter_block(md, "sheet_music", {"pdf": "url"})
+        assert ok is False
+        assert error in err
+        assert str(md) in err
+        assert md.read_text(encoding="utf-8") == original
+
+    def test_a_failed_write_is_reported_and_the_file_left_alone(self, tmp_path, monkeypatch):
+        def fail(path, text):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(_shared_mod, "atomic_write_text", fail)
+        md = tmp_path / "track.md"
+        original = '---\ntitle: "My Track"\n---\n\n# My Track\n'
+        md.write_text(original, encoding="utf-8")
+        ok, err = server._update_frontmatter_block(md, "sheet_music", {"pdf": "url"})
+        assert (ok, err) == (False, f"Cannot write {md}: disk full")
+        assert md.read_text(encoding="utf-8") == original
+
 
 # =============================================================================
 # Tests for diagnose
@@ -15683,23 +16549,46 @@ class TestUpdateFrontmatterBlock:
 class TestDiagnose:
     """Tests for the diagnose() comprehensive health check tool."""
 
-    def _make_healthy_env(self, tmp_path):
-        """Create a state and filesystem that passes all checks."""
-        state = _fresh_state()
-        state["config"]["content_root"] = str(tmp_path / "content")
-        state["config"]["audio_root"] = str(tmp_path / "audio")
-        state["config"]["documents_root"] = str(tmp_path / "docs")
-        state["config"]["artist_name"] = "test-artist"
-        (tmp_path / "content").mkdir()
-        (tmp_path / "audio").mkdir()
-        (tmp_path / "docs").mkdir()
+    @pytest.fixture(autouse=True)
+    def _isolated_config(self, monkeypatch, tmp_path):
+        """The database and cloud checks read config.yaml: never the developer's own."""
+        import tools.database.connection as db_connection
+        import tools.shared.config as shared_config
+
+        self.config_path = tmp_path / "_isolated_config" / "config.yaml"
+        monkeypatch.setattr(shared_config, "CONFIG_PATH", self.config_path)
+        monkeypatch.setattr(db_connection, "CONFIG_PATH", self.config_path)
+
+    def _make_healthy_env(self, tmp_path, **sections):
+        """A config, the cache the real indexer builds from it, and a filesystem that passes all checks.
+
+        ``sections`` adds top-level config sections (``cloud``, ``database``).
+        The state comes from the indexer, not a dict typed by hand, so a check
+        reading a key the cache never stores fails here as it would for users.
+        """
+        import yaml
+
+        from tools.state.indexer import build_state
+
+        for folder in ("content", "audio", "docs"):
+            (tmp_path / folder).mkdir()
+        config = {
+            "artist": {"name": "test-artist"},
+            "paths": {
+                "content_root": str(tmp_path / "content"),
+                "audio_root": str(tmp_path / "audio"),
+                "documents_root": str(tmp_path / "docs"),
+            },
+            **sections,
+        }
+        self.config_path.parent.mkdir(parents=True)
+        self.config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        state = build_state(config, plugin_root=tmp_path)
 
         # State cache file (at patched home)
         cache_dir = tmp_path / ".bitwize-music" / "cache"
         cache_dir.mkdir(parents=True)
-        (cache_dir / "state.json").write_text(
-            json.dumps({"schema_version": "1.2.0", "albums": {}})
-        )
+        (cache_dir / "state.json").write_text(json.dumps(state), encoding="utf-8")
 
         # Fake venv (at patched home) — platform-appropriate layout
         # (bin/python3 on POSIX, Scripts\python.exe on Windows)
@@ -15774,27 +16663,63 @@ class TestDiagnose:
         cloud_check = next(c for c in result["checks"] if c["name"] == "cloud")
         assert cloud_check["status"] == "ok"
 
-    def test_cloud_enabled_missing_creds(self, tmp_path):
-        state = _fresh_state()
-        state["config"]["cloud"] = {"enabled": True, "provider": "r2", "r2": {}}
-        state["config"]["content_root"] = str(tmp_path)
-        state["config"]["audio_root"] = str(tmp_path)
-        state["config"]["documents_root"] = str(tmp_path)
-        state["config"]["artist_name"] = "test"
-        mock_cache = MockStateCache(state)
-
-        plugin_dir = tmp_path / ".claude-plugin"
-        plugin_dir.mkdir()
-        (plugin_dir / "plugin.json").write_text('{"version": "0.84.0"}')
-        (tmp_path / "requirements.txt").write_text("")
-
+    def _check(self, mock_cache, tmp_path, name):
         with patch.object(_shared_mod, "cache", mock_cache), \
              patch.object(_shared_mod, "PLUGIN_ROOT", tmp_path), \
              patch("handlers.health.Path.home", return_value=tmp_path):
             result = json.loads(_run(server.diagnose()))
-        cloud_check = next(c for c in result["checks"] if c["name"] == "cloud")
-        assert cloud_check["status"] == "fail"
-        assert "missing" in cloud_check["detail"].lower()
+        return next(c for c in result["checks"] if c["name"] == name)
+
+    def test_state_cache_reports_its_schema_version(self, tmp_path):
+        """state.json keeps its schema version under "version"."""
+        from tools.state.indexer import CURRENT_VERSION
+
+        check = self._check(self._make_healthy_env(tmp_path), tmp_path, "state_cache")
+        assert check["detail"] == f"Schema {CURRENT_VERSION}, 0 album(s)"
+
+    def test_cloud_enabled_missing_creds(self, tmp_path):
+        """The cloud section comes from config.yaml: the state cache never keeps it."""
+        mock_cache = self._make_healthy_env(
+            tmp_path, cloud={"enabled": True, "provider": "r2", "r2": {"bucket": "promo"}})
+        assert "cloud" not in mock_cache.get_state()["config"]
+
+        check = self._check(mock_cache, tmp_path, "cloud")
+        assert check["status"] == "fail"
+        assert check["detail"] == (
+            "R2 enabled but missing: account_id, access_key_id, secret_access_key")
+
+    def test_cloud_enabled_and_configured(self, tmp_path):
+        r2 = {"account_id": "acct", "access_key_id": "key", "secret_access_key": "secret",
+              "bucket": "promo"}
+        mock_cache = self._make_healthy_env(
+            tmp_path, cloud={"enabled": True, "provider": "r2", "r2": r2})
+
+        check = self._check(mock_cache, tmp_path, "cloud")
+        assert check == {"name": "cloud", "status": "ok", "detail": "Provider: r2, configured"}
+
+    def test_database_check_logs_in_with_the_configured_user(self, tmp_path, monkeypatch):
+        """The login comes from config.yaml: the cache keeps only enabled, host and name."""
+        database = {"enabled": True, "host": "db.example", "port": 6543, "name": "music",
+                    "user": "bitwize", "password": "not-a-real-password"}
+        mock_cache = self._make_healthy_env(tmp_path, database=database)
+        assert "user" not in mock_cache.get_state()["config"]["database"]
+        calls = []
+
+        class _Connection:
+            def close(self):
+                pass
+
+        def _connect(**kwargs):
+            calls.append(kwargs)
+            return _Connection()
+
+        monkeypatch.setitem(sys.modules, "psycopg2", types.SimpleNamespace(connect=_connect))
+
+        check = self._check(mock_cache, tmp_path, "database")
+        assert check == {"name": "database", "status": "ok", "detail": "Connected successfully"}
+        assert calls == [{"host": "db.example", "port": 6543, "dbname": "music",
+                          "user": "bitwize", "password": "not-a-real-password",
+                          "connect_timeout": 5}]
 
     def test_overall_status_worst_of_all(self, tmp_path):
         """Overall status should be the worst of any individual check."""

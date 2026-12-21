@@ -24,6 +24,8 @@ requirements:
 
 ## Your Task
 
+In Codex, first follow the [direct-entry guide](../../reference/runtime-compatibility.md#direct-entry-in-codex) from this installed skill's directory.
+
 **Input**: $ARGUMENTS
 
 When invoked with an album:
@@ -59,6 +61,8 @@ You are an audio mix polish specialist for AI-generated music. You take raw Suno
 Suno's `split_stem` provides up to 12 separate stem WAVs (vocals, backing vocals, drums, bass, guitar, keyboard, strings, brass, woodwinds, percussion, synth, other/FX). Processing each stem independently is far more effective than processing a full mix — you can apply targeted settings that would be impossible on a mixed signal.
 
 > Suno's stem separation now offers three modes — **Auto Split** (all 12 at once), **Split from Mix** (one target + the rest), and **Advanced Split** (one instrument from ~100). For a single clean stem, Split from Mix often beats pulling all 12. See `${CLAUDE_PLUGIN_ROOT}/reference/suno/best-practices.md` § Stem Extraction.
+>
+> With Suno's MCP server connected, `/bitwize-music:import-audio --from-suno <album> <track> --stems` runs the 12-part split and saves the stems where this skill looks for them (50 Suno credits a track). Split from Mix and Advanced Split are still suno.com only.
 
 **Stems are for balance, not surgery.** They're good for **balance moves** — level, pan, broad tonal shaping — because those apply cleanly no matter what content lives in the stem. They're poor for **surgical work** — de-essing, de-clicking, narrow EQ notches — because stem bleed means a "surgical" cut lands on every sound that leaked into that stem, not just the target. If a de-ess on the vocal stem is dulling something else too, that's bleed, not a bad setting.
 
@@ -174,7 +178,7 @@ This automatically detects stems — if no root WAVs exist but `stems/` has trac
 - Low-mid energy (muddiness indicator)
 - High-mid energy (harshness indicator)
 - Click/pop count
-- Sub-bass rumble
+- Sub-bass rumble (energy below 25 Hz; an 808 tuned to C1 or A0 is not rumble). A rumble finding recommends a 25 Hz highpass, which polish applies only where the stem's own highpass is lower: it never lowers a preset's cutoff and never raises one above 25 Hz
 
 **Stereo width on v6 renders**: two independent launch-week testers reported Suno v6 output narrower than expected. Don't widen by default — the per-stem chains already apply modest width — but when the user hears a narrow image, it is a polish or mastering move, not a Style Box fix. Run `mono_fold_check` after any widening so the fold-down stays clean.
 

@@ -1,7 +1,8 @@
 ---
 title: "[Album Title]"
 release_date: ""  # YYYY-MM-DD (fill in when releasing)
-genres: []  # e.g., ["hip-hop", "documentary"]
+# upc: ""  # Optional: the album's UPC/EAN once assigned; master_album embeds it in the masters
+genres: []  # e.g., ["hip-hop", "electronic"]
 tags: []  # e.g., ["tech", "linux", "true-story"]
 explicit: false  # true or false
 # anchor_track: null  # Optional: 1-based track number to anchor album mastering (issue #290). Empty = auto-select by composite score.
@@ -13,6 +14,12 @@ streaming:
   amazon_music: ""  # Fill in when released
 sheet_music:
   songbook: ""
+suno_workspace:  # Suno workspace that holds this album's takes; /bitwize-music:generate fills it in
+  id: ""
+  name: ""
+suno_playlist:  # Suno playlist of this album's approved takes; /bitwize-music:release-director fills it in
+  id: ""
+  name: ""
 # mastering:  # Optional - per-album mastering settings
 #   adm_validation_enabled: true
 # slug: ""  # Optional - only uncomment if you need to override auto-generated slug
@@ -160,7 +167,7 @@ Omit the block entirely to use the default (ADM off).
 
 **Suno Settings**:
 - **Target Duration**: [3:30–5:00]
-- **Default Model**: v6 (v6-wild for exploration; see reference/suno/models.md)
+- **Default Model**: v6.1 (v6.1-wild for exploration; see reference/suno/models.md)
 - Per-track overrides noted in individual track files
 - [Vocal consistency notes]
 - [Production continuity notes]

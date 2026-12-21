@@ -33,9 +33,14 @@ from handlers._shared import (
     _find_wav_source_dir,
     _normalize_slug,
     _safe_json,
+    _slug_from_title,
 )
 
 logger = logging.getLogger(__name__)
+
+# templates/track.md's undecided frontmatter flag: ``explicit:`` with no value
+# (or the ``explicit: false`` the template shipped before #683).
+_RE_TEMPLATE_EXPLICIT_FM = re.compile(r"^explicit:[ \t]*(?:false)?[ \t]*$", re.MULTILINE)
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +136,7 @@ def _check_album_track_consistency(album: dict[str, Any], new_status: str) -> st
 
     Rules:
     - Album "In Progress" -> at least 1 track past "Not Started"
-    - Album "Complete" -> ALL tracks at Generated or Final
+    - Album "Complete" -> ALL tracks Final (status-tracking.md; #679 item 4)
     - Album "Released" -> ALL tracks at Final
     - Levels 0-2 (Concept/Research/Sources Verified) -> no track requirements
     - Empty albums (no tracks) -> always pass
@@ -157,14 +162,15 @@ def _check_album_track_consistency(album: dict[str, Any], new_status: str) -> st
             )
 
     elif canonical == ALBUM_COMPLETE:
-        below = [
+        non_final = [
             slug for slug, t in tracks.items()
-            if _TRACK_STATUS_LEVEL.get(t.get("status", TRACK_NOT_STARTED), 0) < _TRACK_STATUS_LEVEL[TRACK_GENERATED]
+            if t.get("status", TRACK_NOT_STARTED) != TRACK_FINAL
         ]
-        if below:
+        if non_final:
             return (
-                f"Cannot set album to 'Complete' — {len(below)} track(s) below 'Generated': "
-                f"{', '.join(sorted(below)[:5])}. All tracks must be Generated or Final."
+                f"Cannot set album to 'Complete' — {len(non_final)} track(s) not Final: "
+                f"{', '.join(sorted(non_final)[:5])}. An album is Complete when all "
+                f"its tracks are Final."
             )
 
     elif canonical == ALBUM_RELEASED:
@@ -220,7 +226,7 @@ async def update_album_status(album_slug: str, status: str, force: bool = False)
         JSON with update result or error
     """
     from tools.state.indexer import write_state
-    from tools.state.parsers import parse_album_readme
+    from tools.state.parsers import parse_album_readme, sources_verified_cleared
 
     # Validate status
     if status.lower().strip() not in _VALID_ALBUM_STATUSES:
@@ -256,17 +262,18 @@ async def update_album_status(album_slug: str, status: str, force: bool = False)
                 current_status.lower().strip(), current_status)
             if canonical_current == ALBUM_CONCEPT and canonical_status == ALBUM_IN_PROGRESS:
                 album_path = album.get("path", "")
-                if album_path:
-                    sources_path = Path(album_path) / "SOURCES.md"
-                    if sources_path.exists():
-                        return _safe_json({
-                            "error": "Cannot skip to 'In Progress' — this album has SOURCES.md "
-                                     "(documentary). Transition through 'Research Complete' → "
-                                     "'Sources Verified' → 'In Progress' instead, or use "
-                                     "force=True to override. To disable this check, set "
-                                     "generation.require_source_path_for_documentary: false "
-                                     "in config.",
-                        })
+                # Documentary = the album keeps research (SOURCES.md, RESEARCH.md,
+                # a research/ folder), the same test create_track uses (#679 item 6).
+                if album_path and _album_keeps_research(Path(album_path)):
+                    return _safe_json({
+                        "error": "Cannot skip to 'In Progress' — this album keeps research "
+                                 "(SOURCES.md / RESEARCH.md: documentary). Transition through "
+                                 "'Research Complete' → "
+                                 "'Sources Verified' → 'In Progress' instead, or use "
+                                 "force=True to override. To disable this check, set "
+                                 "generation.require_source_path_for_documentary: false "
+                                 "in config.",
+                    })
 
     # Album/track consistency gate: album status must not exceed track statuses
     if not force:
@@ -278,10 +285,12 @@ async def update_album_status(album_slug: str, status: str, force: bool = False)
     # can advance to Sources Verified
     if status.lower().strip() == ALBUM_SOURCES_VERIFIED.lower() and not force:
         tracks = album.get("tracks", {})
+        # Each track's own Sources Verified field decides, not its status: a
+        # verified track still at status Sources Pending counts as verified, an
+        # In Progress track whose sources are pending does not (#679 item 6).
         unverified = [
             s for s, t in tracks.items()
-            if t.get("status", TRACK_NOT_STARTED) in
-            {TRACK_NOT_STARTED, TRACK_SOURCES_PENDING}
+            if not sources_verified_cleared(t.get("sources_verified", "N/A"))
         ]
         if unverified:
             return _safe_json({
@@ -303,6 +312,23 @@ async def update_album_status(album_slug: str, status: str, force: bool = False)
         if non_final:
             release_issues.append(
                 f"{len(non_final)} track(s) not Final: {', '.join(sorted(non_final)[:5])}"
+            )
+
+        # Check 1b: release_date set in the README frontmatter (status-tracking.md:
+        # "Released — release_date set in frontmatter"; #679 item 7). The README
+        # is read fresh: the date may have been set since the last rebuild.
+        release_date = album.get("release_date")
+        if not release_date and album.get("path"):
+            readme_for_date = Path(album["path"]) / "README.md"
+            if readme_for_date.is_file():
+                try:
+                    release_date = parse_album_readme(readme_for_date).get("release_date")
+                except Exception as e:
+                    logger.warning("Cannot read release_date from %s: %s", readme_for_date, e)
+        if not release_date or not str(release_date).strip():
+            release_issues.append(
+                "No release_date in the album README frontmatter — set it with "
+                "update_album_field(album_slug, \"release-date\", \"YYYY-MM-DD\") first"
             )
 
         # Check 2: Audio files exist
@@ -441,6 +467,22 @@ async def update_album_status(album_slug: str, status: str, force: bool = False)
     })
 
 
+def _album_keeps_research(album_dir: Path) -> bool:
+    """True when the album folder holds source or research material, under any name.
+
+    ``SOURCES.md`` is only one spelling. Most research-backed albums keep a
+    ``RESEARCH.md`` or a ``research/`` folder and no ``SOURCES.md`` at all, and
+    a few use names such as ``primary-sources/``. Anything named for sources or
+    research counts. A folder that cannot be listed counts too: the doubt
+    should leave a track waiting for a human, not wave it through.
+    """
+    try:
+        names = [entry.name.lower() for entry in album_dir.iterdir()]
+    except OSError:
+        return True
+    return any("source" in name or "research" in name for name in names)
+
+
 async def create_track(
     album_slug: str,
     track_number: str | int,
@@ -449,18 +491,30 @@ async def create_track(
 ) -> str:
     """Create a new track file in an album from the track template.
 
-    Copies the track template, fills in track number and title placeholders,
-    and optionally keeps documentary sections (Source, Original Quote).
+    Copies the track template and fills in what is already known: the track
+    number and title, the album link, and the Explicit flag from the album.
+    A non-documentary track gets ``Sources Verified: N/A`` only on an album
+    that keeps no source or research material (no SOURCES.md, RESEARCH.md,
+    research/ folder or the like); otherwise it stays ``❌ Pending`` for a
+    human.
+    The Lyrics Box and Style Box keep the template's placeholders, which the
+    pre-generation gates treat as unwritten.
+
+    The filename is made from the title with its punctuation removed:
+    "It's a Bicycle" becomes ``04-its-a-bicycle.md``. Use the returned
+    ``track_slug`` to refer to the track afterwards.
 
     Args:
         album_slug: Album slug (e.g., "my-album")
         track_number: Positive track number as a numeric string or int
             (e.g., "01", "2", 7). Anything else returns a structured error.
-        title: Track title (e.g., "My New Track")
-        documentary: Keep source/quote sections (default: strip them)
+        title: Track title (e.g., "My New Track"). Needs at least one letter
+            or digit.
+        documentary: Keep source/quote sections and leave Sources Verified
+            pending (default: strip the sections)
 
     Returns:
-        JSON with created file path or error
+        JSON with created file path, track_slug and filename, or error
     """
     normalized, album, error = _find_album_or_error(album_slug)
     if error:
@@ -471,9 +525,13 @@ async def create_track(
     if not album_path:
         return _safe_json({"error": f"No path stored for album '{normalized}'"})
 
-    tracks_dir = Path(album_path) / "tracks"
-    if not tracks_dir.is_dir():
-        return _safe_json({"error": f"tracks/ directory not found in {album_path}"})
+    album_dir = Path(album_path)
+    if not album_dir.is_dir():
+        return _safe_json({"error": f"Album folder not found: {album_path}"})
+    # Git keeps no empty folder, so an album committed before its first track
+    # comes back without tracks/. It is made just before the track is written,
+    # rather than the album being refused.
+    tracks_dir = album_dir / "tracks"
 
     # Validate track_number: must be a positive integer, as an int or a
     # numeric string (#372). Check bool explicitly — it is an int subclass,
@@ -499,17 +557,36 @@ async def create_track(
     # Normalize track number to zero-padded two digits
     padded = str(number).zfill(2)
 
-    # Build slug from number and title
-    title_slug = _normalize_slug(title)
+    # Build the filename from the number and the title. A title is prose, so its
+    # punctuation is cleaned out here ("It's a Bicycle" -> "its-a-bicycle").
+    # Names that already exist are still resolved with _normalize_slug.
+    title_slug = _slug_from_title(title)
+    if not title_slug:
+        return _safe_json({
+            "error": (
+                f"Invalid title {title!r}: a track title needs at least one "
+                "letter or digit to make a filename from"
+            ),
+        })
     filename = f"{padded}-{title_slug}.md"
     track_path = tracks_dir / filename
 
-    if track_path.exists():
-        return _safe_json({
-            "created": False,
-            "error": f"Track file already exists: {track_path}",
-            "path": str(track_path),
-        })
+    # A track made before filenames were cleaned may sit under the old spelling
+    # ("04-it's-a-bicycle.md"). It is the same track: do not make a second one.
+    existing_names = [track_path]
+    try:
+        old_spelling = tracks_dir / f"{padded}-{_normalize_slug(title)}.md"
+    except ValueError:
+        old_spelling = track_path  # the old rule refused this title outright
+    if old_spelling != track_path:
+        existing_names.append(old_spelling)
+    for existing in existing_names:
+        if existing.exists():
+            return _safe_json({
+                "created": False,
+                "error": f"Track file already exists: {existing}",
+                "path": str(existing),
+            })
 
     # Read template
     assert _shared.PLUGIN_ROOT is not None
@@ -522,8 +599,12 @@ async def create_track(
     except (OSError, UnicodeDecodeError) as e:
         return _safe_json({"error": f"Cannot read track template: {e}"})
 
-    # Fill in placeholders
-    album_title = album.get("title", normalized)
+    # Fill in placeholders. An album whose README is still templates/album.md has
+    # the title "[Album Title]"; linking that gave "[[Album Title]](../README.md)".
+    # Until the album is named, the slug is the honest label.
+    album_title = str(album.get("title") or "").strip()
+    if not album_title or album_title.startswith("["):
+        album_title = normalized
     # The frontmatter title is a quoted YAML scalar (title: "[Track Title]"),
     # so it must receive a properly escaped value — a raw replace of a title
     # containing a double quote would break the YAML and silently drop every
@@ -542,10 +623,26 @@ async def create_track(
 
     # Fill frontmatter placeholders
     content = content.replace("track_number: 0", f"track_number: {number}")
-    content = content.replace(
-        "explicit: false",
-        f"explicit: {'true' if album.get('explicit', False) else 'false'}",
-    )
+    # Explicit is decided per track, once its lyrics are checked: a fresh
+    # track keeps the template's blank flag and "Yes / No" row, so the
+    # pre-generation gate blocks until someone decides (#370, #683). The one
+    # thing carried over is a "Yes" from an album the user marked explicit —
+    # the safe direction; an album's false is the album template's default,
+    # not a decision about this track.
+    if album.get("explicit") is True:
+        content = _RE_TEMPLATE_EXPLICIT_FM.sub("explicit: true", content, count=1)
+        content = content.replace(
+            "| **Explicit** | Yes / No |", "| **Explicit** | Yes |",
+        )
+
+    # A track with no source material has nothing for a human to verify. The
+    # template's "❌ Pending" stays wherever there may be sources: on a
+    # documentary track, and on any album that keeps research of its own.
+    if not documentary and not _album_keeps_research(Path(album_path)):
+        content = content.replace(
+            "| **Sources Verified** | ❌ Pending |",
+            "| **Sources Verified** | N/A |",
+        )
 
     # Strip documentary sections if not needed
     if not documentary:
@@ -563,6 +660,7 @@ async def create_track(
 
     # Write file
     try:
+        tracks_dir.mkdir(exist_ok=True)
         atomic_write_text(track_path, content)
     except OSError as e:
         return _safe_json({"error": f"Cannot write track file: {e}"})
@@ -572,20 +670,23 @@ async def create_track(
     # Refresh state so subsequent tools (get_track, update_track_field,
     # list_tracks, ...) can find the new track without a manual rebuild_state,
     # mirroring create_album_structure. The file is already written, so a
-    # rebuild failure is non-fatal — log it but still report the create as
-    # successful (same pattern as create_idea/promote_idea).
-    try:
-        _shared.cache.rebuild()
-    except Exception as e:
-        logger.warning("Track created but cache rebuild failed: %s", e)
-
-    return _safe_json({
+    # rebuild failure does not undo the create: it is reported in "warnings".
+    result: dict[str, Any] = {
         "created": True,
         "path": str(track_path),
         "album_slug": normalized,
         "track_slug": f"{padded}-{title_slug}",
         "filename": filename,
-    })
+    }
+    # A failed rebuild — returned or raised — is reported (#679 item 9).
+    _rebuilt, rebuild_error = _shared.rebuild_cache()
+    result["indexed"] = rebuild_error is None
+    if rebuild_error is not None:
+        logger.warning("Track created but cache rebuild failed: %s", rebuild_error)
+        result["warnings"] = [_shared.rebuild_warning(
+            f"The track file was created at {track_path}", rebuild_error,
+        )]
+    return _safe_json(result)
 
 
 # ---------------------------------------------------------------------------

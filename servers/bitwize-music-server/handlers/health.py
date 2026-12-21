@@ -7,11 +7,12 @@ import json
 import logging
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from handlers import _shared
 from handlers._shared import _safe_json
 from handlers._shared import get_plugin_version as _read_plugin_version
+from tools.shared import mcp_registrations as _mcp_registrations
 from tools.shared.venv import venv_python
 from tools.state import indexer
 
@@ -88,16 +89,81 @@ def _find_plugin_cache_dir() -> Path | None:
     return candidates[0]
 
 
-def _check_skill_registration() -> dict[str, Any]:
-    """Compare on-disk skills against the Claude Code plugin cache.
+# Suno's official MCP server. The plugin does not ship it; the user adds it once.
+SUNO_MCP_HOST = "api.suno.com"
+SUNO_MCP_URL = "https://api.suno.com/mcp"
+SUNO_MCP_FIX: dict[str, str] = {
+    "add": f"claude mcp add --transport http suno {SUNO_MCP_URL}",
+    "then": "Run /mcp and sign in to Suno",
+    "everywhere": "Add --scope user to the command to have it in every project",
+    "other_assistants": "https://help.suno.com/en/articles/14551425",
+}
 
-    Scans ``{PLUGIN_ROOT}/skills/*/SKILL.md`` for the canonical set of
-    skill names, then compares against the cached copy at
-    ``~/.claude/plugins/cache/bitwize-music/*/skills/*/SKILL.md``.
 
-    Returns:
-        dict with status ("ok", "stale", "no_cache"), missing skills,
-        ghost skills, counts, cached version, and fix message.
+def _check_suno_mcp(runtime: Literal["claude", "codex"]) -> dict[str, Any]:
+    """Report optional Suno registration and the workspace's reminder preference."""
+    state = _shared.cache.get_state() if _shared.cache is not None else {}
+    config = (state or {}).get("config") or indexer.build_config_section(indexer.read_config() or {})
+    generation = config.get("generation", {}) or {}
+    reminder = bool(generation.get("suno_mcp_reminder", True))
+    if runtime == "codex":
+        # The MCP process cannot see the host's effective profile and workspace settings.
+        return {
+            "status": "not_checked",
+            "reminder": reminder,
+            "message": ("Check Suno in the active Codex session or run codex mcp list "
+                        "in the same workspace and profile."),
+        }
+
+    servers = _mcp_registrations.find_servers(SUNO_MCP_HOST, include_codex=False)
+    result: dict[str, Any] = {
+        "status": "configured" if servers else "missing",
+        "servers": servers,
+        "reminder": reminder,
+    }
+    if not servers:
+        result["fix"] = dict(SUNO_MCP_FIX)
+    return result
+
+
+def _directory_marketplace_root() -> Path | None:
+    """The folder Claude Code loads bitwize-music from directly, if it does.
+
+    A marketplace added from a local folder (``claude plugin marketplace add
+    <path>``) is recorded in ``~/.claude/plugins/known_marketplaces.json`` with
+    a ``directory`` source. Claude Code then loads the plugin's skills and MCP
+    server from that folder, not from the plugin cache. Returns None for any
+    other source, or when the file is missing or unreadable.
+    """
+    path = Path.home() / ".claude" / "plugins" / "known_marketplaces.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    entry = data.get("bitwize-music") if isinstance(data, dict) else None
+    source = entry.get("source") if isinstance(entry, dict) else None
+    if not isinstance(source, dict) or source.get("source") != "directory":
+        return None
+    folder = source.get("path")
+    return Path(folder).expanduser() if isinstance(folder, str) and folder else None
+
+
+def _same_folder(a: Path, b: Path) -> bool:
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return False
+
+
+def _check_skill_registration(runtime: Literal["claude", "codex"] = "claude") -> dict[str, Any]:
+    """Inspect the plugin's installed skill files.
+
+    Claude Code directory installs use the skills in that directory. Other
+    installs compare skill names with the Claude Code cache to find missing
+    or extra entries. If the cache is unavailable, return "no_cache".
+
+    Codex gets the installed skill count with "not_checked", or "error" if the
+    plugin has no skill files. Use Codex's skills/list API to check registration.
     """
     assert _shared.PLUGIN_ROOT is not None
 
@@ -106,6 +172,37 @@ def _check_skill_registration() -> dict[str, Any]:
         p.parent.name
         for p in (_shared.PLUGIN_ROOT / "skills").glob("*/SKILL.md")
     }
+
+    if runtime == "codex":
+        return {
+            "status": "not_checked" if source_skills else "error",
+            "source_count": len(source_skills),
+            "message": (
+                "Canonical skill files are present. Codex host registration is "
+                "not checked by MCP; verify the installed skills in Codex's "
+                "skill picker or skills/list API."
+                if source_skills else "No canonical skill files found in the plugin."
+            ),
+        }
+
+    # Installed from a local folder: Claude Code loads the skills from that
+    # folder, so there is no cached copy to fall behind. The copy that may sit
+    # in the cache is a leftover from the first install, and comparing against
+    # it reported a maintainer's newest skills as missing at every session start.
+    local_root = _directory_marketplace_root()
+    if local_root is not None and _same_folder(local_root, _shared.PLUGIN_ROOT):
+        return {
+            "status": "ok",
+            "source": "directory",
+            "source_count": len(source_skills),
+            "ok_count": len(source_skills),
+            "missing": [],
+            "ghost": [],
+            "message": (
+                f"Claude Code loads bitwize-music straight from {local_root}, so its "
+                "skills are the ones in that folder; a restart picks up new ones."
+            ),
+        }
 
     # Find the plugin cache
     cache_dir = _find_plugin_cache_dir()
@@ -209,8 +306,11 @@ async def get_pending_migrations() -> str:
 
     Returns:
         JSON with installed_version, last_migrated_version, reason
-        ("untracked" | "upgrade" | "current" | "unknown"), count, and
-        pending[] (each with version, summary, categories, actions, body, file).
+        ("untracked" | "upgrade" | "current" | "unknown"), count,
+        pending[] (each with version, summary, categories, actions, body, file),
+        and malformed[] — notes in the pending range that could not be parsed,
+        each with file, path and reason, so session start can show them
+        instead of skipping their upgrade actions silently (#676).
     """
     state = _shared.cache.get_state()
     result = indexer.get_pending_migrations(state, _shared.PLUGIN_ROOT)
@@ -304,17 +404,21 @@ async def check_venv_health() -> str:
     return _safe_json(result)
 
 
-async def health_check() -> str:
-    """Run startup health checks: venv packages and skill registration.
+async def health_check(runtime: Literal["claude", "codex"] = "claude") -> str:
+    """Check dependencies, skills, and album slug collisions at session startup.
 
-    Combines check_venv_health and skill registration checks into a
-    single call for session startup. Use this instead of calling
-    check_venv_health directly during session start.
+    Args:
+        runtime: Calling host. "claude" (default) uses Claude Code's skill
+            diagnostics. "codex" counts the installed skill files. Check
+            Codex registration in the skill picker or with skills/list.
 
     Returns:
         JSON with overall status ("ok", "warn", "fail"), per-check
-        summaries, raw results for venv and skills, and an album slug
-        collision section ("ok" or "collision" with details and fix).
+        summaries, raw results for venv and skills, an album slug
+        collision section ("ok" or "collision" with details and fix), and
+        a suno section with the reminder setting. Claude Code gets registration
+        details or setup instructions. Codex checks registration in the active host.
+        The Suno check's "info" status leaves the overall status unchanged.
     """
     checks: list[dict[str, Any]] = []
 
@@ -340,8 +444,8 @@ async def health_check() -> str:
         checks.append({"name": "venv", "status": "fail",
                         "detail": venv_raw.get("message", venv_status)})
 
-    # --- Skill registration check ---
-    skills_raw = _check_skill_registration()
+    # --- Skill check ---
+    skills_raw = _check_skill_registration(runtime)
     skills_status = skills_raw.get("status", "error")
     if skills_status == "ok":
         checks.append({"name": "skills", "status": "ok",
@@ -359,6 +463,12 @@ async def health_check() -> str:
         checks.append({"name": "skills", "status": "warn",
                         "detail": "No plugin cache found",
                         "fix": skills_raw.get("fix_message")})
+    elif skills_status == "not_checked":
+        checks.append({"name": "skills", "status": "info",
+                        "detail": skills_raw["message"]})
+    else:
+        checks.append({"name": "skills", "status": "fail",
+                        "detail": skills_raw.get("message", skills_status)})
 
     # --- Album slug collision check (#392) ---
     # .get: pre-1.3.0 states (and an unloadable cache) lack album_collisions.
@@ -366,7 +476,8 @@ async def health_check() -> str:
     album_collisions = state.get("album_collisions", [])
     if album_collisions:
         slugs = ", ".join(c.get("slug", "?") for c in album_collisions)
-        fix = ("Rename one album with /bitwize-music:rename or move its "
+        rename = "$bitwize-music:rename" if runtime == "codex" else "/bitwize-music:rename"
+        fix = (f"Rename one album with {rename} or move its "
                "directory, then run rebuild_state.")
         collisions_raw: dict[str, Any] = {
             "status": "collision",
@@ -382,7 +493,21 @@ async def health_check() -> str:
         checks.append({"name": "collisions", "status": "ok",
                         "detail": "No album slug collisions"})
 
-    # --- Overall status ---
+    # --- Suno MCP server (optional, so "info" rather than "warn" when missing) ---
+    suno_raw = _check_suno_mcp(runtime)
+    if suno_raw["status"] == "configured":
+        first = suno_raw["servers"][0]
+        checks.append({"name": "suno", "status": "ok",
+                        "detail": (f"Suno MCP server configured as "
+                                   f"'{first['name']}' ({first['scope']})")})
+    elif suno_raw["status"] == "not_checked":
+        checks.append({"name": "suno", "status": "info", "detail": suno_raw["message"]})
+    else:
+        checks.append({"name": "suno", "status": "info",
+                        "detail": "Suno MCP server not configured (optional)",
+                        "fix": SUNO_MCP_FIX["add"]})
+
+    # --- Overall status ("info" is neither a warning nor a failure) ---
     statuses = [c["status"] for c in checks]
     if "fail" in statuses:
         overall = "fail"
@@ -397,6 +522,7 @@ async def health_check() -> str:
         "venv": venv_raw,
         "skills": skills_raw,
         "collisions": collisions_raw,
+        "suno": suno_raw,
     })
 
 
@@ -444,7 +570,7 @@ def _check_state_cache() -> dict[str, Any]:
         return {"name": "state_cache", "status": "fail",
                 "detail": f"Cannot parse state.json: {e}"}
 
-    version = data.get("schema_version", "unknown")
+    version = data.get("version", "unknown")
     album_count = len(data.get("albums", {}))
     return {"name": "state_cache", "status": "ok",
             "detail": f"Schema {version}, {album_count} album(s)"}
@@ -487,10 +613,12 @@ def _check_ffmpeg() -> dict[str, Any]:
 
 def _check_database() -> dict[str, Any]:
     """Check database connectivity if enabled."""
-    state = _shared.cache.get_state()
-    db_config = state.get("config", {}).get("database", {})
+    # From config.yaml itself: the state cache keeps only enabled, host and
+    # name, and leaves the login out on purpose.
+    from tools.database.connection import get_db_config
 
-    if not db_config.get("enabled"):
+    db_config = get_db_config()
+    if not db_config:
         return {"name": "database", "status": "ok",
                 "detail": "Not enabled (optional)"}
 
@@ -521,23 +649,24 @@ def _check_database() -> dict[str, Any]:
 
 def _check_cloud() -> dict[str, Any]:
     """Check cloud config if enabled."""
-    state = _shared.cache.get_state()
-    cloud = state.get("config", {}).get("cloud", {})
+    # From config.yaml itself: the state cache doesn't keep the cloud section.
+    from tools.shared.config import coerce_yaml_bool, load_config
 
-    if not cloud.get("enabled"):
+    cloud = (load_config() or {}).get("cloud") or {}
+    if not coerce_yaml_bool(cloud.get("enabled", False), default=False, context="cloud.enabled"):
         return {"name": "cloud", "status": "ok",
                 "detail": "Not enabled (optional)"}
 
     provider = cloud.get("provider", "")
     if provider == "r2":
-        r2 = cloud.get("r2", {})
+        r2 = cloud.get("r2") or {}
         missing = [f for f in ("account_id", "access_key_id", "secret_access_key", "bucket")
                    if not r2.get(f)]
         if missing:
             return {"name": "cloud", "status": "fail",
                     "detail": f"R2 enabled but missing: {', '.join(missing)}"}
     elif provider == "s3":
-        s3 = cloud.get("s3", {})
+        s3 = cloud.get("s3") or {}
         missing = [f for f in ("access_key_id", "secret_access_key", "bucket")
                    if not s3.get(f)]
         if missing:

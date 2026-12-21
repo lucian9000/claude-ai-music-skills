@@ -28,6 +28,8 @@ allowed-tools:
 
 ## Instructions
 
+In Codex, read and follow [codex.md](codex.md) from this skill's installed directory.
+
 When this skill is invoked with an album name:
 
 ### Step 1: Find the Album via MCP
@@ -36,6 +38,7 @@ When this skill is invoked with an album name:
 2. If not found: MCP returns available albums — suggest closest match or `/bitwize-music:new-album`
 3. If multiple matches: list all with paths, ask user which one
 4. If MCP returns stale/missing cache error: call `rebuild_state()` then retry
+5. If the result includes a `collision_warning`, ask the user to resolve the duplicate slug before reading progress or updating the session.
 
 ### Step 2: Get Album Progress
 
@@ -58,8 +61,8 @@ Based on album and track statuses, identify the workflow phase:
 | In Progress | Mixed, some "Not Started" | Writing - Need to complete lyrics (or route instrumental tracks to suno-engineer) |
 | In Progress | Some "Sources Pending" | Verification - Need human verification of sources |
 | In Progress | All have lyrics | Ready to Generate - Run Ready to Generate checkpoint |
-| In Progress | Some "Generated" | Generating - Continue generating on Suno. Check Generation Logs for rejected tracks needing regeneration |
-| In Progress | All "Generated", none "Final" | Review & Approve - Listen to generated tracks, mark keepers with ✓, regenerate rejected ones |
+| In Progress | Some "Generated" | Generating - Continue with `/bitwize-music:generate` (or on suno.com). Check Generation Logs for rejected tracks needing regeneration |
+| In Progress | All "Generated", none "Final" | Review & Approve - Listen to generated tracks (`/bitwize-music:listen`), mark keepers with ✓, regenerate rejected ones |
 | Complete | All "Final" | Mastering - Ready to master audio |
 | Released | All "Final" | Released - Album is live |
 
@@ -75,7 +78,7 @@ Present a clear status report:
    Status: [Album Status]
 
 📊 Progress:
-   - Tracks: [X completed / Y total] ([N vocal, M instrumental])
+   - Tracks: [X completed / Y total] ([N vocal, M instrumental]) — completed = Final (`tracks_completed`); Generated tracks still await a keeper
    - Not Started: X
    - In Progress: Y
    - Generated: Z
@@ -113,6 +116,10 @@ Album Status = "Research Complete"
       YES → "Create Style Box for instrumental track [name]. Use /bitwize-music:suno-engineer"
       NO  → "Ready to write! Pick a track and use /bitwize-music:lyric-writer"
 
+Any track whose Sources Verified field isn't "Verified" or "N/A"; blank counts as N/A (phase: Verification)
+  → "Verify sources for [track]. Run /bitwize-music:verify-sources [album]"
+    Verification comes before writing and generating, so this beats every check below.
+
 Album has tracks with "Not Started"
   → Is the first not-started track instrumental?
     YES → "Create Style Box for [track]. Use /bitwize-music:suno-engineer directly (instrumental track)"
@@ -121,23 +128,20 @@ Album has tracks with "Not Started"
 Album has tracks with "In Progress" (lyrics partially written)
   → "Finish lyrics for [first in-progress track]. Use /bitwize-music:lyric-writer"
 
-Album has tracks with "Sources Pending"
-  → "Verify sources for [track]. Run /bitwize-music:verify-sources [album]"
-
 All tracks have lyrics (or Style Box for instrumentals), none generated
   → Mixed album (vocal + instrumental)?
     YES → "All tracks ready! Run /bitwize-music:pronunciation-specialist on vocal tracks, then /bitwize-music:lyric-reviewer, then /bitwize-music:pre-generation-check to validate all gates (instrumental tracks auto-skip lyrics gates)."
     NO  → "All lyrics complete! Style prompts should be ready. Run /bitwize-music:pronunciation-specialist to check for pronunciation risks, then /bitwize-music:lyric-reviewer for final QC, then /bitwize-music:pre-generation-check to validate all gates before generating on Suno."
 
 Some tracks generated, some not
-  → Any Generated tracks without ✓ in Generation Log Rating?
-    YES → "Track [name] was generated but not approved. Listen and decide:
+  → Any Generated tracks without ✓ in Generation Log Rating? (`get_album_progress` lists them under `takes_pending_decision`, with how many takes each has)
+    YES → "Track [name] was generated but not approved. Listen (/bitwize-music:listen [album] [track]) and decide:
            - Happy? Mark ✓ in Generation Log and set Status: Final
            - Not happy? Log the reason, then:
              Style issue → /bitwize-music:suno-engineer to revise Style Box
              Lyrics issue → /bitwize-music:lyric-writer to fix, then regenerate
-             Bad luck → Regenerate on Suno with same settings (it's non-deterministic)"
-    NO  → "Generate [first un-generated track] on Suno. Use /bitwize-music:suno-engineer"
+             Bad luck → /bitwize-music:generate again with the same settings (it's non-deterministic)"
+    NO  → "Generate [first un-generated track]: /bitwize-music:generate [album] [track] (or on suno.com via /bitwize-music:clipboard)"
 
 All tracks generated, none Final
   → "All tracks generated! Listen to each track and approve:
@@ -145,13 +149,14 @@ All tracks generated, none Final
      - Reject and regenerate any that don't meet quality standards
      - Once all have ✓, batch-approve:
        Use update_track_field(album_slug, track_slug, 'status', 'Final') for each approved track.
-       Once all Final, album advances to Complete automatically."
+       The tool advances the album to Complete itself when the last track goes Final,
+       and keeps each track's row in the README Tracklist current."
 
 All tracks generated, some Final
   → Any Generated (non-Final) tracks without ✓?
     YES → "Review track [name] — listen and approve (✓) or regenerate"
     NO  → "All tracks approved! Batch-approve: update_track_field(album_slug, track_slug, 'status', 'Final') for each.
-           Then import audio with /bitwize-music:import-audio, then master with /bitwize-music:mastering-engineer"
+           Then import audio with /bitwize-music:import-audio (--from-suno pulls each keeper straight from Suno), then master with /bitwize-music:mastering-engineer"
 
 All tracks Final
   → "All tracks approved! Import audio with /bitwize-music:import-audio, then master with /bitwize-music:mastering-engineer"

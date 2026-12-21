@@ -1,6 +1,6 @@
 # Skills Reference
 
-All 53 skills, invoked with `/bitwize-music:<skill-name>`. Claude also uses them automatically when relevant.
+All 63 skills, invoked with `/bitwize-music:<skill-name>`. Claude also uses them automatically when relevant.
 
 ---
 
@@ -12,8 +12,17 @@ All 53 skills, invoked with `/bitwize-music:<skill-name>`. Claude also uses them
 | `lyric-refiner` | Multi-pass refinement for tightening, cohesion, album unity |
 | `album-conceptualizer` | Album concepts, tracklist architecture, 7 planning phases |
 | `suno-engineer` | Technical Suno prompting, model choice and generation settings |
+| `generate` | Generate a track through Suno's MCP server — gates, cost, two takes, logging; songs, covers, saved Voices, spoken word and MIDI scores |
+| `listen` | Play takes or local audio in the terminal, or open the song page in the browser |
+| `check-take` | Check takes against the track file with Suno's listening agent — lyrics sung, tempo, voice, problems |
+| `edit-take` | Fix one thing in a take (a word, a line, a section, an instrument) and keep the rest of its audio; or make an instrumental version of it |
+| `extend-take` | Carry a take on from a point in its audio — more of a song that stopped early, or a new second half — and join the result into whole songs |
+| `sound-effects` | Make a sound effect, a one-shot or a loop for an album through Suno's MCP server |
+| `lyric-video` | Make a lyric video for a track through Suno's MCP server: the cover under the keeper with the words burned in, saved with the mastered audio |
+| `music-video` | Make a music video for a track through Suno's Sequences: shots on the song's sections, keyframes, a free animatic, then clips for the shots you pick (paid, step by step) |
+| `suno-voice` | Put one of your saved Suno Voices on a track or an album, list your Voices, or get Suno's link to make a new one |
 | `pronunciation-specialist` | Prevent Suno mispronunciations with phonetic spelling |
-| `album-art-director` | Album artwork concepts and multi-platform AI art prompts |
+| `album-art-director` | Album artwork concepts and multi-platform AI art prompts; can have the Codex CLI or Suno's image tool make the cover (`artwork.generator: codex` or `suno`) |
 | `mix-engineer` | Per-stem audio polish (noise reduction, EQ, compression) |
 | `mastering-engineer` | Audio mastering for streaming platforms (-14 LUFS) |
 
@@ -52,12 +61,13 @@ The research system is coordinated by a lead `/researcher` skill that dispatches
 
 | Skill | Description |
 |-------|-------------|
-| `promo-director` | Generate 15-second vertical promo videos |
+| `promo-director` | Generate 15-second vertical promo videos; on request, a clip Suno generates for a passage of a track (paid) |
 | `promo-writer` | Platform-specific social media copy |
 | `promo-reviewer` | Review and polish promo copy before release |
 | `cloud-uploader` | Upload promo content to Cloudflare R2 or AWS S3 |
 | `sheet-music-publisher` | Convert audio to sheet music, create printable songbooks |
 | `release-director` | QA, distribution prep, platform uploads |
+| `release-kit` | Everything the DistroKid and SoundCloud upload forms ask for, on one page with copy buttons and pre-upload checks |
 
 ## Album Management
 
@@ -70,7 +80,7 @@ The research system is coordinated by a lead `/researcher` skill that dispatches
 | `album-ideas` | Track and manage album idea backlog |
 | `promote-idea` | Promote a pending idea into a full album in one shot |
 | `rename` | Rename album or track, update all paths |
-| `import-audio` | Move audio files to correct album location |
+| `import-audio` | Move audio files to the album, or pull the keeper's WAV and stems from Suno |
 | `import-track` | Move track markdown files to correct location |
 | `import-art` | Place album art in audio and content directories |
 | `clipboard` | Copy track content to system clipboard |

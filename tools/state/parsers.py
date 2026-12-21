@@ -10,6 +10,7 @@ Uses regex against the exact markdown table format in templates:
 from __future__ import annotations
 
 import re
+import unicodedata
 import warnings
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,37 @@ _RE_MARKDOWN_LINK = re.compile(r'\[([^\]]+)\]')
 _RE_DIGIT_EXTRACT = re.compile(r'(\d+)')
 _RE_IDEAS_SECTION = re.compile(r'^##\s+Ideas\b', re.MULTILINE)
 _RE_IDEAS_SPLIT = re.compile(r'^###\s+', re.MULTILINE)
+# A Fade Out value is seconds only when it starts with the number: "3s",
+# "3.0", "8s (loops toward silence)". "No (loops to track 1)" is not 1 s.
+# Release codes, once a distributor has assigned them: an ISRC is CC-XXX-YY-NNNNN
+# (stored compact, upper case), a UPC 12 digits or an EAN 13.
+_RE_ISRC = re.compile(r'[A-Z]{2}[A-Z0-9]{3}\d{7}')
+_RE_UPC = re.compile(r'\d{12,13}')
+_RE_CODE_SEPARATORS = re.compile(r'[\s-]')
+_RE_FADE_OUT_SECONDS = re.compile(
+    r'(\d+(?:\.\d+)?)\s*(?:s|secs?|seconds?)?(?!\w)', re.IGNORECASE)
+
+
+def _release_code(value: Any, pattern: re.Pattern[str]) -> str | None:
+    """*value* without spaces or hyphens, upper case, when it matches *pattern*.
+
+    YAML reads an unquoted UPC as a number, so the value is taken as text first.
+    Anything else (blank, "pending", a code cut short) gives None.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    code = _RE_CODE_SEPARATORS.sub('', str(value)).upper()
+    return code if pattern.fullmatch(code) else None
+
+
+def normalize_isrc(value: Any) -> str | None:
+    """*value* as a compact upper-case ISRC (USABC2300001), or None when it isn't one."""
+    return _release_code(value, _RE_ISRC)
+
+
+def normalize_upc(value: Any) -> str | None:
+    """*value* as a 12-digit UPC or 13-digit EAN without separators, or None when it isn't one."""
+    return _release_code(value, _RE_UPC)
 
 
 def _frontmatter_bool(value: Any, default: bool = False, context: str = "explicit") -> bool:
@@ -47,12 +79,14 @@ def _frontmatter_bool(value: Any, default: bool = False, context: str = "explici
 def parse_frontmatter(text: str) -> dict[str, Any]:
     """Parse YAML frontmatter from markdown content.
 
-    Expects content starting with '---' delimiter.
+    Expects content starting with '---' delimiter. A UTF-8 byte order mark
+    before it, which some editors write, is ignored.
 
     Returns:
         Dict of frontmatter fields, or empty dict if no frontmatter found.
         On parse error, returns {'_error': str}.
     """
+    text = text.removeprefix('\ufeff')
     if not text.startswith('---'):
         return {}
 
@@ -107,40 +141,120 @@ def _extract_table_value(text: str, key: str) -> str | None:
     return None
 
 
+# Marks a status or a Sources Verified value may be dressed in without changing
+# what it says: markdown emphasis (**Final**, _Final_, `Final`, ~~ ~~) and
+# symbols such as ✅ ✓ ⏳ (with their variation selectors and joiners).
+_DECORATION_INLINE = re.compile(r'[*`]|~~')
+_DECORATION_CATEGORIES = ('So', 'Sk', 'Mn', 'Cf')
+
+
+def _strip_decoration(raw: str) -> str:
+    """*raw* without emphasis markers and without symbols or blanks at either end."""
+    text = _DECORATION_INLINE.sub('', raw).strip()
+
+    def _is_decoration(ch: str) -> bool:
+        return ch.isspace() or ch == '_' or unicodedata.category(ch) in _DECORATION_CATEGORIES
+
+    start, end = 0, len(text)
+    while start < end and _is_decoration(text[start]):
+        start += 1
+    while end > start and _is_decoration(text[end - 1]):
+        end -= 1
+    return text[start:end]
+
+
+_STATUS_MAP = {
+    'concept': 'Concept',
+    'in progress': 'In Progress',
+    'research complete': 'Research Complete',
+    'sources verified': 'Sources Verified',
+    'complete': 'Complete',
+    'released': 'Released',
+    'not started': 'Not Started',
+    'sources pending': 'Sources Pending',
+    'generated': 'Generated',
+    'final': 'Final',
+}
+
+
 def _normalize_status(raw: str | None) -> str:
     """Normalize a status string to canonical form.
 
-    Handles common variations and template placeholders.
+    A status is recognised only as a whole: case and decoration (``✅ Final``,
+    ``**Final**``, surrounding blanks) are ignored, and nothing else is. A
+    value that merely starts with a status ("Finalizing", "Final mix pending",
+    "Released soon") is not that status: it comes back as written (trimmed),
+    so no gate mistakes it for one. Blank gives "Unknown". (#679 item 5)
     """
-    if not raw:
+    if not raw or not raw.strip():
         return "Unknown"
 
     status = raw.strip()
+    canonical = _STATUS_MAP.get(re.sub(r'\s+', ' ', _strip_decoration(status)).lower())
+    return canonical if canonical is not None else status
 
-    # Map common variations to canonical names
-    status_map = {
-        'concept': 'Concept',
-        'in progress': 'In Progress',
-        'research complete': 'Research Complete',
-        'sources verified': 'Sources Verified',
-        'complete': 'Complete',
-        'released': 'Released',
-        'not started': 'Not Started',
-        'sources pending': 'Sources Pending',
-        'generated': 'Generated',
-        'final': 'Final',
-    }
 
-    lower = status.lower()
-    if lower in status_map:
-        return status_map[lower]
+# The Sources Verified field. Only "Verified" (with or without a date) and
+# "N/A" clear a track for generation; anything else is still waiting for a
+# human (#679 item 1).
+_MONTHS = (r'(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?')
+_RE_SOURCES_DATE = (
+    r'(?:\d{4}(?:[-/.]\d{1,2}(?:[-/.]\d{1,2})?)?'
+    r'|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}'
+    rf'|{_MONTHS}\s+\d{{1,2}}(?:st|nd|rd|th)?,?\s+\d{{4}}'
+    rf'|\d{{1,2}}(?:st|nd|rd|th)?\s+{_MONTHS},?\s+\d{{4}})'
+)
+_RE_SOURCES_VERIFIED = re.compile(
+    r'verified(?:\s*(?:\((' + _RE_SOURCES_DATE + r')\)'
+    r'|(?:[-\u2013\u2014:,]\s*|on\s+|\s+)(' + _RE_SOURCES_DATE + r')))?',
+    re.IGNORECASE,
+)
 
-    # If it starts with a known status, use that (handles trailing content)
-    for key, val in status_map.items():
-        if lower.startswith(key):
-            return val
 
-    return status
+def normalize_sources_verified(raw: str | None) -> str:
+    """The canonical form of a track's Sources Verified value.
+
+    ``N/A`` for no value or exactly N/A; ``Verified`` or ``Verified (<date>)``
+    for exactly "Verified", optionally dated; ``Pending`` for anything marked
+    ❌ or starting with "pending"; otherwise the value as written (trimmed).
+    Decoration (✅, bold) is ignored. "Verified, 2 still pending", "Not
+    verified", "Unverified", "⏳ Pending" and "TBD" are not Verified.
+    """
+    if raw is None or not raw.strip():
+        return 'N/A'
+    value = raw.strip()
+    bare = re.sub(r'\s+', ' ', _strip_decoration(value))
+    lower = bare.lower()
+    if '❌' in value or lower.startswith('pending'):
+        return 'Pending'
+    if lower == 'n/a':
+        return 'N/A'
+    match = _RE_SOURCES_VERIFIED.fullmatch(bare)
+    if match:
+        date = match.group(1) or match.group(2)
+        return f'Verified ({date})' if date else 'Verified'
+    return value
+
+
+def sources_verified_cleared(value: str | None) -> bool:
+    """True when a Sources Verified value lets the track go ahead: Verified or N/A.
+
+    Accepts a raw table value or the canonical one the state holds. Everything
+    else — Pending, "Not verified", "TBD", a half-verified note — blocks.
+    """
+    canonical = normalize_sources_verified(value)
+    return canonical == 'N/A' or _RE_SOURCES_VERIFIED.fullmatch(canonical) is not None
+
+
+def _parse_suno_ref(value: Any) -> dict[str, str] | None:
+    """A ``{id, name}`` block from album frontmatter (``suno_workspace``,
+    ``suno_playlist``), or None when it is unset."""
+    if not isinstance(value, dict):
+        return None
+    ref_id = str(value.get('id') or '').strip()
+    if not ref_id:
+        return None
+    return {'id': ref_id, 'name': str(value.get('name') or '').strip()}
 
 
 def parse_album_readme(path: Path) -> dict[str, Any]:
@@ -182,6 +296,9 @@ def parse_album_readme(path: Path) -> dict[str, Any]:
     else:
         result['title'] = _extract_heading(text)
     result['release_date'] = fm.get('release_date') or None
+    upc = normalize_upc(fm.get('upc'))
+    if upc:
+        result['upc'] = upc
     result['explicit'] = _frontmatter_bool(fm.get('explicit', False))
 
     # Optional anchor-track override for album mastering (issue #290 phase 2).
@@ -241,6 +358,12 @@ def parse_album_readme(path: Path) -> dict[str, Any]:
         # Try extracting from path (albums/{genre}/{album}/)
         result['genre'] = _extract_genre_from_path(path)
 
+    # The Suno workspace that holds this album's takes (set by /bitwize-music:generate).
+    # None until a workspace has been recorded; the template ships an empty block.
+    result['suno_workspace'] = _parse_suno_ref(fm.get('suno_workspace'))
+    # The Suno playlist of the album's approved takes (set by /bitwize-music:release-director).
+    result['suno_playlist'] = _parse_suno_ref(fm.get('suno_playlist'))
+
     # Album Details table fields
     result['status'] = _normalize_status(_extract_table_value(text, 'Status'))
 
@@ -257,7 +380,7 @@ def parse_album_readme(path: Path) -> dict[str, Any]:
     # without touching it), so feeding this into state made a full rebuild
     # regress a count the incremental path had right. The state field is
     # derived from the track files by indexer._count_completed_tracks (#523).
-    completed_statuses = {'Final', 'Generated'}
+    completed_statuses = {'Final'}  # complete = Final, as in the indexer (#683)
     result['tracks_completed'] = sum(
         1 for t in tracklist if t.get('status') in completed_statuses
     )
@@ -402,7 +525,9 @@ def parse_track_file(path: Path) -> dict[str, Any]:
     explicit_raw = _extract_table_value(text, 'Explicit')
     if explicit_raw:
         result['explicit'] = explicit_raw.lower().strip() in ('yes', 'true')
-    elif 'explicit' in fm:
+    elif fm.get('explicit') is not None:
+        # A blank `explicit:` (the template's undecided flag) is not a value
+        # to coerce or warn about; it reads as False like a missing key.
         result['explicit'] = _frontmatter_bool(fm['explicit'])
     else:
         result['explicit'] = False
@@ -426,38 +551,25 @@ def parse_track_file(path: Path) -> dict[str, Any]:
     if fm_suno_url and str(fm_suno_url).strip():
         result['suno_url'] = str(fm_suno_url).strip()
 
-    # Fade Out (duration in seconds, or None)
-    fade_out_raw = _extract_table_value(text, 'Fade Out')
-    if fade_out_raw and fade_out_raw.strip() not in ('—', '\u2013', '-', ''):
-        # Extract numeric value: "5s" → 5.0, "5" → 5.0, "10.5s" → 10.5
-        fade_match = re.search(r'(\d+(?:\.\d+)?)', fade_out_raw)
-        if fade_match:
-            result['fade_out'] = float(fade_match.group(1))
-        else:
-            result['fade_out'] = None
-    else:
-        result['fade_out'] = None
+    # Fade Out: the seconds of fade mastering adds at the end of the track.
+    # A value starting with a number above zero is that fade; anything else
+    # ("0", "—", "No (seamless loop)", "None — it stops") is no fade (None).
+    # No row, or a blank one, leaves fade_out unset: the track never said, so
+    # mastering applies its default (fade_out_for_track).
+    fade_out_raw = (_extract_table_value(text, 'Fade Out') or '').strip()
+    if fade_out_raw:
+        fade_match = _RE_FADE_OUT_SECONDS.match(fade_out_raw)
+        seconds = float(fade_match.group(1)) if fade_match else 0.0
+        result['fade_out'] = seconds if seconds > 0 else None
 
-    # Sources Verified
-    sources_raw = _extract_table_value(text, 'Sources Verified')
-    if sources_raw:
-        raw_lower = sources_raw.strip().lower()
-        if 'n/a' in raw_lower:
-            result['sources_verified'] = 'N/A'
-        elif '❌' in sources_raw or raw_lower == 'pending' or raw_lower.startswith('pending'):
-            # Check pending BEFORE verified so "pending verification" doesn't match "verified"
-            result['sources_verified'] = 'Pending'
-        elif '✅' in sources_raw or raw_lower == 'verified' or raw_lower.startswith('verified'):
-            # Preserve verification date if present (e.g., "✅ Verified (2025-01-15)")
-            date_match = re.search(r'\((\d{4}-\d{2}-\d{2})\)', sources_raw)
-            if date_match:
-                result['sources_verified'] = f'Verified ({date_match.group(1)})'
-            else:
-                result['sources_verified'] = 'Verified'
-        else:
-            result['sources_verified'] = sources_raw
-    else:
-        result['sources_verified'] = 'N/A'
+    # ISRC, once the distributor has assigned one; master_album embeds it.
+    isrc = normalize_isrc(fm.get('isrc'))
+    if isrc:
+        result['isrc'] = isrc
+
+    # Sources Verified — only Verified (any date) or N/A clear the track (#679 item 1)
+    result['sources_verified'] = normalize_sources_verified(
+        _extract_table_value(text, 'Sources Verified'))
 
     return result
 
@@ -541,10 +653,10 @@ _bold_field_cache: dict[str, re.Pattern[str]] = {}
 
 
 def _extract_bold_field(text: str, key: str) -> str | None:
-    """Extract value from **Key**: Value pattern in text."""
+    """Extract value from a **Key**: Value line, or **Key:** Value."""
     if key not in _bold_field_cache:
         _bold_field_cache[key] = re.compile(
-            r'\*\*' + re.escape(key) + r'\*\*\s*:\s*(.+)', re.IGNORECASE
+            r'\*\*' + re.escape(key) + r'(?::\*\*|\*\*\s*:)\s*(.+)', re.IGNORECASE
         )
     match = _bold_field_cache[key].search(text)
     if match:

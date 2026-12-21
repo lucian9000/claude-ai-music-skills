@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections import Counter
 
 import pytest
 
@@ -11,11 +12,18 @@ pytestmark = pytest.mark.plugin
 class TestSkillCount:
     """README skill count must match actual count."""
 
+    def test_readme_model_counts(self, project_root, all_skill_frontmatter):
+        readme = (project_root / "README.md").read_text(encoding="utf-8")
+        table = readme.split("### Multi-Model Orchestration", 1)[1].split("\n##", 1)[0]
+        rows = re.findall(r"^\|[^|]+\|\s*`(\w+)`\s*\|\s*(\d+)\s*\|", table, re.MULTILINE)
+        actual = Counter(skill["model"] for skill in all_skill_frontmatter.values())
+        assert {tier: int(count) for tier, count in rows} == actual
+
     def test_readme_skill_count(self, project_root, all_skill_frontmatter):
         readme_path = project_root / "README.md"
         assert readme_path.exists(), "Required file missing: README.md"
 
-        readme_content = readme_path.read_text()
+        readme_content = readme_path.read_text(encoding="utf-8")
         match = (
             re.search(r'\*\*(\d+)\s+specialized skills\*\*', readme_content)
             or re.search(r'Skill System\s*\((\d+)\s+Skills\)', readme_content)
@@ -27,11 +35,20 @@ class TestSkillCount:
             "this pattern, but do not leave the check silently disabled."
         )
 
-        claimed = int(match.group(1))
         actual = len(all_skill_frontmatter)
-        assert claimed == actual, (
-            f"README claims {claimed} skills, actual is {actual}"
-        )
+        assert int(match.group(1)) == actual, f"README skill overview should list {actual} skills"
+
+        for section, pattern in (
+            ("Project Structure", r'^skills/\s+(\d+) skill definitions'),
+            ("Detailed Documentation", r'^\| All (\d+) skills \|'),
+        ):
+            count = re.search(pattern, readme_content, re.MULTILINE)
+            assert count and int(count.group(1)) == actual, (
+                f"README {section} should list {actual} skills"
+            )
+
+        for count in re.findall(r'^All (\d+) skills load\b', readme_content, re.MULTILINE):
+            assert int(count) == actual, f"README Codex install instructions should list {actual} skills"
 
 
 class TestVersionSync:
@@ -164,6 +181,50 @@ class TestHealthCheckCollisionDocs:
         assert "COLLISIONS" in report.group(), (
             "health-check Report Format has no COLLISIONS section slot "
             "alongside VENV/SKILLS"
+        )
+
+
+class TestHealthCheckSunoDocs:
+    """Skills documenting health_check must surface its suno section."""
+
+    ADD_COMMAND = "claude mcp add --transport http suno https://api.suno.com/mcp"
+
+    def test_session_start_shows_how_to_add_suno(self, skills_dir):
+        content = (skills_dir / "session-start" / "SKILL.md").read_text()
+
+        step_16 = re.search(r'## Step 1\.6.*?(?=\n## Step 2)', content, re.DOTALL)
+        assert step_16, "session-start SKILL.md missing Step 1.6 section"
+        text = step_16.group()
+        assert "health_check" in text and "suno" in text, (
+            "session-start Step 1.6 does not read the health_check suno section"
+        )
+        assert self.ADD_COMMAND in text, (
+            "session-start Step 1.6 does not show how to add Suno's MCP server"
+        )
+        assert "/mcp" in text, "session-start Step 1.6 does not say to sign in with /mcp"
+        assert "suno_mcp_reminder" in text, (
+            "session-start Step 1.6 does not honour generation.suno_mcp_reminder"
+        )
+
+        report = re.search(r'## Report Format.*?```.*?```', content, re.DOTALL)
+        assert report and "Suno:" in report.group(), (
+            "session-start Report Format has no Suno line"
+        )
+
+    def test_health_check_documents_suno(self, skills_dir):
+        content = (skills_dir / "health-check" / "SKILL.md").read_text()
+        report = re.search(r'## Report Format.*?(?=\n## Remember|$)', content, re.DOTALL)
+        assert report, "health-check SKILL.md missing Report Format section"
+        assert "SUNO" in report.group(), (
+            "health-check Report Format has no SUNO section slot alongside VENV/SKILLS/COLLISIONS"
+        )
+        assert self.ADD_COMMAND in report.group()
+
+    def test_setup_skill_uses_the_same_add_command(self, skills_dir):
+        content = (skills_dir / "setup" / "SKILL.md").read_text()
+        assert self.ADD_COMMAND in content
+        assert "health_check" in content, (
+            "setup Step 3.5 should check health_check's suno section before telling the user to add the server"
         )
 
 

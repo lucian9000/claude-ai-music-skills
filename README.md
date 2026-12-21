@@ -13,6 +13,14 @@ Questions? See the [FAQ](FAQ.md).
 
 ---
 
+## See It in Action
+
+![Listening to two takes in iTerm2 panes beside Claude Code, with the track's lyrics below](docs/images/listen-iterm2.gif)
+
+`/bitwize-music:listen the-nub 02 --iterm2` opens both takes of a track as Suno players beside the session, with the track's lyrics underneath, so you can hear them side by side without leaving the terminal.
+
+macOS is my daily driver, so it's where this plugin gets the most real-world use. Every change is also tested on Linux and Windows in CI. The iTerm2 panes shown here need macOS. Everywhere else, the same command opens your takes in the browser.
+
 ## Example Workflow
 
 ```
@@ -29,13 +37,25 @@ Claude: Drafts lyrics, checks prosody and rhyme schemes
         Scans for pronunciation risks, suggests phonetic fixes
         Builds the Suno style prompt and generation settings (model, Variety, Max Mode)
 
-You:    "Track sounds great, here are the stems"
-Claude: Imports stems from Suno, polishes per-stem
+You:    "What would two takes cost?"
+Claude: Checks the generation gates and quotes the Suno credit cost
+
+You:    "Go ahead at that price"
+Claude: Generates both takes and opens them in the browser
+
+You:    "Keep the second take. Here are the stems"
+Claude: Imports the supplied stems and polishes each one
         Masters to -14 LUFS for streaming
-        Generates promo video and social media copy
+        Makes promo videos and drafts social media copy
+
+You:    "All the masters are ready. Let's plan the release"
+Claude: Reviews the release checklist and prepares the distributor metadata
 ```
 
-Concept to released album. You generate on Suno, everything else happens in the terminal.
+Concept to released album, from the terminal. Connect Suno's own MCP server and generation happens there too — and you still listen to every take before it's approved.
+
+> [!WARNING]
+> [Suno's MCP server](https://suno.com/mcp) is available on every Suno plan, and songs made through it use your plan's credits. Visuals (album art, lyric videos, promo clips and music videos) need a paid Suno plan, and some AI apps only let you add a connector on one of their own paid plans. Without the server, the rest of the plugin works the same, and you paste the lyrics and style prompt into suno.com as before. Suno still adds tools and changes their arguments, so if one of the skills that use it (`generate`, `listen`, `check-take`, `edit-take`, `extend-take`, `sound-effects`, `suno-voice`, `lyric-video`, `music-video` and `import-audio --from-suno`) misbehaves after a Suno update, [open an issue](https://github.com/bitwize-music-studio/claude-ai-music-skills/issues).
 
 ---
 
@@ -50,17 +70,57 @@ Then run `/bitwize-music:setup` to detect your environment and install dependenc
 
 **Platform**: macOS, Linux, WSL2, and native Windows are all fully supported. The full test suite runs on windows-latest in CI (plus dedicated Windows legs for the MCP boot check and MuseScore PDF export) — the MCP server, state cache, non-audio workflow, and the ffmpeg audio pipeline all run natively there. Promo video works on Windows too, though it's verified by hand rather than continuously guarded (its tests mock ffmpeg). Sheet music works natively too: MuseScore PDF export is CI-verified on windows-latest, and AnthemScore transcription runs against a licensed install (its free trial exposes no CLI on any OS, so that caveat isn't Windows-specific). Python 3.11+ for the MCP server and audio tools. See the [compatibility matrix](reference/cross-platform/tool-compatibility-matrix.md) for the per-feature breakdown.
 
+### OpenAI Codex (experimental)
+
+Install the plugin from GitHub.
+
+```bash
+codex plugin marketplace add bitwize-music-studio/claude-ai-music-skills
+codex plugin add bitwize-music@bitwize-music
+```
+
+For a local checkout, pass its absolute path to `codex plugin marketplace add`,
+then run the same `codex plugin add` command.
+
+In a new Codex session, run `$bitwize-music:setup`, then
+`$bitwize-music:configure` to set your artist name and workspace paths.
+Both skills are also in the skill picker. Setup uses the installed plugin's
+requirements and the Python 3.11+ venv shared with Claude Code at
+`~/.bitwize-music/venv`.
+See the [runtime guide](reference/runtime-compatibility.md) for setup paths
+and MCP checks.
+
+The lyrics starter opens `lyric-writer`. Suno preparation opens `suno-engineer`.
+Both load the installed guides and your workspace instructions even with
+hooks disabled. So do `lyric-reviewer`, `pre-generation-check`, `generate`,
+`new-album`, `researcher`, `import-audio` and `mix-engineer`.
+
+[#548](https://github.com/bitwize-music-studio/claude-ai-music-skills/issues/548)
+tracks Codex support for the plugin.
+
 ---
 
 ## Architecture
 
 This is where the engineering lives. The plugin is a case study in how far you can push Claude Code's plugin system.
 
-### Skill System (53 Skills)
+### Skill System (63 Skills)
 
 Each skill is a self-contained markdown file with a YAML frontmatter that declares its model, description, and when it should activate. Skills range from simple clipboard operations to multi-step creative workflows. Claude routes to skills automatically based on context, or you invoke them directly with `/bitwize-music:<name>`.
 
 The lyric-writer knows prosody rules, rhyme scheme analysis, and Suno's pronunciation quirks. The mastering-engineer knows loudness targets per platform and genre-specific EQ curves. The researcher coordinates parallel sub-agents across 10 domain specializations.
+
+In Codex, run `$bitwize-music:session-start` when you open your music
+workspace. Use `$bitwize-music:resume my-album` to resume a named album, or
+omit the name to use the saved session. Both skills read the installed
+[plugin rules](reference/plugin-rules.md) and your workspace overrides.
+
+To load the rules automatically, review the optional `SessionStart` hook
+in `/hooks` or Settings → Hooks on desktop. Once you trust it, sessions
+in or under your content, audio and documents folders get the full rules.
+Elsewhere you get a link or a setup hint. The hook runs with `python3`
+(`py -3` on Windows). You can still run `$bitwize-music:session-start`
+without trusting the hook.
 
 See [docs/skills.md](docs/skills.md) for the full reference.
 
@@ -71,8 +131,8 @@ Skills declare which Claude model they need. Creative work that directly impacts
 | Tier | `model:` | Skills | Rationale |
 |------|----------|--------|-----------|
 | Creative | `opus` | 7 | Lyrics, Suno prompts, album concepts, legal/verification research — output quality defines the music |
-| Reasoning | `sonnet` | 30 | Research coordination, pronunciation analysis, most workflows |
-| Mechanical | `haiku` | 16 | Imports, validation, clipboard, help — speed over creativity |
+| Reasoning | `sonnet` | 41 | Research coordination, pronunciation analysis, most workflows |
+| Mechanical | `haiku` | 15 | Imports, validation, clipboard, help — speed over creativity |
 
 Skills declare the tier alias, not a pinned version, so each one tracks the current frontier model in its tier automatically — no per-skill edit when a new Claude generation ships.
 
@@ -110,7 +170,7 @@ Nothing ships without passing gates:
 
 ### CI/CD
 
-6 GitHub Actions workflows: tests (4,412 across ubuntu/macOS/Windows, plus lint, security scanning with bandit + pip-audit, and static validation), real-service integration (Postgres, SeaweedFS/S3, MuseScore), nightly deep tests, auto-release from changelog, PR target enforcement, and version sync. Dependabot watches pip and Actions versions weekly.
+6 GitHub Actions workflows: tests (6,022 across ubuntu/macOS/Windows, plus lint, security scanning with bandit + pip-audit, and static validation), real-service integration (Postgres, SeaweedFS/S3, MuseScore), nightly deep tests, auto-release from changelog, PR target enforcement, and version sync. Dependabot watches pip and Actions versions weekly.
 
 Coverage is measured on all three OSes and gated on the **combined** total, not one platform's view. That matters because every `sys.platform == "win32"` branch is unreachable on Linux — measuring only there made the platform-specific code invisible to the gate, which is exactly where this project's real bugs have lived. The merge is asserted rather than assumed: a mis-specified path mapping makes `coverage combine` report the Linux-only number while looking like success, so the job fails unless a known win32-only line is genuinely covered.
 
@@ -119,7 +179,7 @@ Coverage is measured on all three OSes and gated on the **combined** total, not 
 ## Project Structure
 
 ```
-skills/              53 skill definitions (markdown + YAML frontmatter)
+skills/              63 skill definitions (markdown + YAML frontmatter)
 servers/             MCP server (Python, 80+ tools)
 tools/               Audio mastering, promo videos, sheet music, cloud uploads
 reference/           46+ docs — Suno guides, mastering workflows, genre references
@@ -135,7 +195,7 @@ config/              Example config and setup docs
 
 | Topic | Location |
 |-------|----------|
-| All 53 skills | [docs/skills.md](docs/skills.md) |
+| All 63 skills | [docs/skills.md](docs/skills.md) |
 | Configuration | [docs/configuration.md](docs/configuration.md) |
 | Troubleshooting | [docs/troubleshooting.md](docs/troubleshooting.md) |
 | Changelog | [CHANGELOG.md](CHANGELOG.md) |
@@ -161,6 +221,7 @@ config/              Example config and setup docs
 <a href="https://github.com/medinabestari"><img src="https://images.weserv.nl/?url=github.com/medinabestari.png&h=60&w=60&fit=cover&mask=circle" width="60" height="60" alt="@medinabestari"></a>
 <a href="https://github.com/cbrahms"><img src="https://images.weserv.nl/?url=github.com/cbrahms.png&h=60&w=60&fit=cover&mask=circle" width="60" height="60" alt="@cbrahms"></a>
 <a href="https://github.com/wufei-png"><img src="https://images.weserv.nl/?url=github.com/wufei-png.png&h=60&w=60&fit=cover&mask=circle" width="60" height="60" alt="@wufei-png"></a>
+<a href="https://github.com/divya0795"><img src="https://images.weserv.nl/?url=github.com/divya0795.png&h=60&w=60&fit=cover&mask=circle" width="60" height="60" alt="@divya0795"></a>
 
 If you make something with this, I'd genuinely love to hear it — [@bitwizemusic](https://x.com/bitwizemusic) on X, [join the Discord](https://discord.gg/dMURByGF), or [open a discussion](https://github.com/bitwize-music-studio/claude-ai-music-skills/discussions).
 
